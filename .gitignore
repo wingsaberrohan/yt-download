@@ -1,5 +1,6 @@
 # Local FFmpeg (users add their own per README)
 ffmpeg/
+imageio_ffmpeg_bin/
 ffmpeg*.7z
 ffmpeg*.zip
 *.7z
@@ -9,6 +10,7 @@ downloads/
 
 # Local download history DB
 download_history/
+app_state/
 
 # Python
 venv/
@@ -33,3 +35,4 @@ Thumbs.db
 # Env
 .env
 .env.local
+.codex_deps/

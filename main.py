@@ -25,7 +25,7 @@ def main():
     setup_local_ffmpeg(APP_ROOT)
 
     if not check_ffmpeg():
-        setup_imageio_ffmpeg()
+        setup_imageio_ffmpeg(WRITABLE_ROOT)
 
     if not check_ffmpeg():
         if not getattr(sys, "frozen", False):

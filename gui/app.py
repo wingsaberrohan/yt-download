@@ -20,6 +20,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from downloader import (
     start_download, retry_failed,
+    get_ffmpeg_status, maybe_refresh_ffmpeg,
     FORMAT_AUDIO, FORMAT_MP4, MP4_QUALITIES, AUDIO_FORMATS,
     PlaylistResult, TrackInfo,
     MSG_PLAYLIST_INFO, MSG_TRACK_START, MSG_TRACK_PROGRESS,
@@ -35,6 +36,12 @@ try:
     from upload_to_telegram import upload_folder_to_telegram
 except ImportError:
     upload_folder_to_telegram = None
+
+
+APP_BG = ("#F8FAFC", "#0F172A")
+PANEL_BG = ("#FFFFFF", "#111827")
+PANEL_ALT_BG = ("#E2E8F0", "#1E293B")
+MUTED_TEXT = ("#475569", "#AAB0B8")
 
 
 def is_supported_url(text: str) -> bool:
@@ -120,6 +127,7 @@ class MainWindow(ctk.CTkFrame):
         self._track_rows: dict[int, _TrackRowUI] = {}
 
         self._build_ui()
+        self.after(300, self._check_ffmpeg_health)
         self.after(800, self._check_ytdlp_update_available)
         self._refresh_history()
         self.after(150, lambda: self.url_entry.focus_set())
@@ -163,9 +171,12 @@ class MainWindow(ctk.CTkFrame):
             if not latest or not current or latest == current:
                 return
             if _version_tuple(latest) > _version_tuple(current):
-                self.after(0, lambda: self.version_var.set(
-                    f"yt-dlp: {current}  (update {latest} available)"
-                ))
+                try:
+                    self.after(0, lambda: self.version_var.set(
+                        f"yt-dlp: {current}  (update {latest} available)"
+                    ))
+                except (RuntimeError, tk.TclError):
+                    pass
         threading.Thread(target=check, daemon=True).start()
 
     @staticmethod
@@ -193,17 +204,670 @@ class MainWindow(ctk.CTkFrame):
             if h < 200:
                 return
             # ~30% of window, clamped — leaves ~40%+ for tabs + chrome on ~820px height
-            sh = max(160, min(380, int(h * 0.30)))
+            if h < 560:
+                sh = max(110, min(175, int(h * 0.30)))
+            else:
+                sh = max(140, min(340, int(h * 0.34)))
             self.settings_scroll.configure(height=sh)
+            if getattr(self, "preview_title_label", None):
+                self.preview_title_label.configure(
+                    wraplength=max(220, self.winfo_width() - 245)
+                )
         except Exception:
             pass
 
     def _on_self_configure(self, event):
         if event.widget is not self:
             return
-        self._schedule_settings_scroll_height()
+        try:
+            width = self._logical_window_width()
+            side_pad = max(16, (width - 1800) // 2)
+            if getattr(self, "_content", None):
+                self._content.grid_configure(padx=side_pad)
+            if getattr(self, "_left_panel", None):
+                self._left_panel.configure(width=self._left_pane_width(width))
+            self._configure_dynamic_wraps()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _left_pane_width(window_width: int) -> int:
+        if window_width >= 1600:
+            return 500
+        if window_width >= 1280:
+            return 460
+        return 420
+
+    def _logical_window_width(self) -> int:
+        width = self.winfo_width()
+        try:
+            scaling = ctk.ScalingTracker.get_widget_scaling(self) or 1
+            width = int(width / scaling)
+        except Exception:
+            pass
+        return width
+
+    @staticmethod
+    def _scrollbar_kwargs() -> dict:
+        return {
+            "scrollbar_button_color": ("#CBD5E1", "#334155"),
+            "scrollbar_button_hover_color": ("#94A3B8", "#475569"),
+        }
+
+    def _configure_dynamic_wraps(self):
+        left_width = self._left_pane_width(self._logical_window_width())
+        if getattr(self, "preview_title_label", None):
+            self.preview_title_label.configure(wraplength=max(190, left_width - 195))
+
+    def _section_label(self, parent, text: str):
+        ctk.CTkLabel(
+            parent,
+            text=text,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            text_color=("#334155", "#CBD5E1"),
+        ).pack(anchor="w", pady=(12, 4))
+
+    def _build_header(self, parent):
+        header = ctk.CTkFrame(parent, fg_color="transparent")
+        header.grid(row=0, column=0, sticky="ew", pady=(12, 8))
+        header.grid_columnconfigure(0, weight=1)
+        header.grid_columnconfigure(1, weight=0)
+
+        title_group = ctk.CTkFrame(header, fg_color="transparent")
+        title_group.grid(row=0, column=0, sticky="w")
+        ctk.CTkLabel(
+            title_group,
+            text="YouTube Downloader",
+            font=ctk.CTkFont(size=22, weight="bold"),
+        ).pack(anchor="w")
+
+        status_row = ctk.CTkFrame(title_group, fg_color="transparent")
+        status_row.pack(anchor="w", pady=(2, 0))
+        self.version_var = tk.StringVar(value=f"yt-dlp: {get_current_version()}")
+        self.ffmpeg_status_var = tk.StringVar(value="FFmpeg: checking...")
+        ctk.CTkLabel(
+            status_row,
+            textvariable=self.version_var,
+            font=ctk.CTkFont(size=11),
+            text_color=MUTED_TEXT,
+        ).pack(side="left", padx=(0, 14))
+        ctk.CTkLabel(
+            status_row,
+            textvariable=self.ffmpeg_status_var,
+            font=ctk.CTkFont(size=11),
+            text_color=MUTED_TEXT,
+        ).pack(side="left")
+
+        header_actions = ctk.CTkFrame(header, fg_color="transparent")
+        header_actions.grid(row=0, column=1, sticky="e")
+        ctk.CTkButton(
+            header_actions,
+            text="Update yt-dlp",
+            width=110,
+            height=30,
+            command=self._update_ytdlp_clicked,
+            fg_color="#475569",
+            hover_color="#334155",
+        ).pack(side="left", padx=(0, 12))
+        self.theme_switch = ctk.CTkSwitch(
+            header_actions,
+            text="Dark Mode",
+            command=self._toggle_theme,
+            font=ctk.CTkFont(size=12),
+        )
+        self.theme_switch.pack(side="left")
+        self.theme_switch.select()
+
+    def _build_left_controls(self, parent):
+        self._left_panel = ctk.CTkFrame(parent, fg_color=PANEL_BG, corner_radius=8)
+        self._left_panel.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
+        self._left_panel.grid_propagate(False)
+        self._left_panel.configure(width=self._left_pane_width(self._logical_window_width()))
+        self._left_panel.grid_rowconfigure(0, weight=1)
+        self._left_panel.grid_rowconfigure(1, weight=0)
+        self._left_panel.grid_columnconfigure(0, weight=1)
+
+        self.settings_scroll = ctk.CTkScrollableFrame(
+            self._left_panel,
+            fg_color="transparent",
+            corner_radius=0,
+            **self._scrollbar_kwargs(),
+        )
+        self.settings_scroll.grid(row=0, column=0, sticky="nsew", padx=12, pady=(12, 8))
+        sc = self.settings_scroll
+
+        self._section_label(sc, "Source")
+        ctk.CTkLabel(
+            sc,
+            text="Video URL",
+            font=ctk.CTkFont(size=13),
+        ).pack(anchor="w")
+        self.url_var = tk.StringVar()
+        self.url_entry = ctk.CTkEntry(
+            sc,
+            textvariable=self.url_var,
+            placeholder_text="https://www.youtube.com/watch?v=...",
+            height=36,
+        )
+        self.url_entry.pack(fill="x", pady=(3, 6))
+
+        url_buttons = ctk.CTkFrame(sc, fg_color="transparent")
+        url_buttons.pack(fill="x", pady=(0, 8))
+        ctk.CTkButton(
+            url_buttons,
+            text="Paste",
+            width=82,
+            height=32,
+            command=self._paste_url,
+        ).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(
+            url_buttons,
+            text="Fetch preview",
+            width=120,
+            height=32,
+            command=self._fetch_preview,
+        ).pack(side="left")
+
+        self.preview_frame = ctk.CTkFrame(sc, fg_color=PANEL_ALT_BG, corner_radius=8)
+        self.preview_frame.pack(fill="x", pady=(0, 8))
+        self.preview_inner = ctk.CTkFrame(self.preview_frame, fg_color="transparent")
+        self.preview_inner.pack(fill="x", padx=8, pady=8)
+        self.preview_thumb_label = ctk.CTkLabel(
+            self.preview_inner,
+            text="",
+            width=140,
+            height=79,
+        )
+        self.preview_thumb_label.pack(side="left", padx=(0, 10))
+        self.preview_title_var = tk.StringVar(value="")
+        self.preview_title_label = ctk.CTkLabel(
+            self.preview_inner,
+            textvariable=self.preview_title_var,
+            font=ctk.CTkFont(size=12),
+            wraplength=240,
+            anchor="w",
+            justify="left",
+        )
+        self.preview_title_label.pack(side="left", fill="x", expand=True)
+        self._preview_image = None
+        self._preview_temp_file = None
+
+        self._section_label(sc, "Download")
+        fmt_frame = ctk.CTkFrame(sc, fg_color="transparent")
+        fmt_frame.pack(fill="x", pady=(0, 8))
+        self.format_var = tk.StringVar(value=FORMAT_AUDIO)
+        ctk.CTkRadioButton(
+            fmt_frame,
+            text="Audio",
+            variable=self.format_var,
+            value=FORMAT_AUDIO,
+            command=self._on_format_change,
+        ).pack(side="left", padx=(0, 16))
+        ctk.CTkRadioButton(
+            fmt_frame,
+            text="Video (MP4)",
+            variable=self.format_var,
+            value=FORMAT_MP4,
+            command=self._on_format_change,
+        ).pack(side="left")
+
+        self.options_container = ctk.CTkFrame(sc, fg_color="transparent")
+        self.options_container.pack(fill="x", pady=(0, 8))
+        self.audio_options = ctk.CTkFrame(self.options_container, fg_color="transparent")
+        ctk.CTkLabel(
+            self.audio_options,
+            text="Audio format",
+            font=ctk.CTkFont(size=13),
+        ).pack(anchor="w")
+        self.audio_fmt_var = tk.StringVar(value=AUDIO_FORMATS[0][0])
+        ctk.CTkComboBox(
+            self.audio_options,
+            variable=self.audio_fmt_var,
+            values=[a[0] for a in AUDIO_FORMATS],
+            state="readonly",
+            height=32,
+        ).pack(fill="x", pady=(3, 0))
+
+        self.video_options = ctk.CTkFrame(self.options_container, fg_color="transparent")
+        ctk.CTkLabel(
+            self.video_options,
+            text="Video quality",
+            font=ctk.CTkFont(size=13),
+        ).pack(anchor="w")
+        self.quality_var = tk.StringVar(value=MP4_QUALITIES[0][0])
+        ctk.CTkComboBox(
+            self.video_options,
+            variable=self.quality_var,
+            values=[q[0] for q in MP4_QUALITIES],
+            state="readonly",
+            height=32,
+        ).pack(fill="x", pady=(3, 0))
+        self._on_format_change()
+
+        self._section_label(sc, "Destination")
+        self.out_var = tk.StringVar(value=os.path.abspath("downloads"))
+        ctk.CTkLabel(sc, text="Output folder", font=ctk.CTkFont(size=13)).pack(anchor="w")
+        out_frame = ctk.CTkFrame(sc, fg_color="transparent")
+        out_frame.pack(fill="x", pady=(3, 8))
+        ctk.CTkEntry(
+            out_frame,
+            textvariable=self.out_var,
+            height=34,
+        ).pack(side="left", fill="x", expand=True, padx=(0, 8))
+        ctk.CTkButton(
+            out_frame,
+            text="Browse",
+            width=82,
+            height=34,
+            command=self._browse_output,
+        ).pack(side="left")
+
+        self.cookie_var = tk.StringVar(value="")
+        ctk.CTkLabel(sc, text="Cookies", font=ctk.CTkFont(size=13)).pack(anchor="w")
+        cookie_frame = ctk.CTkFrame(sc, fg_color="transparent")
+        cookie_frame.pack(fill="x", pady=(3, 8))
+        ctk.CTkEntry(
+            cookie_frame,
+            textvariable=self.cookie_var,
+            height=34,
+            placeholder_text="No cookie file",
+        ).pack(side="left", fill="x", expand=True, padx=(0, 8))
+        ctk.CTkButton(
+            cookie_frame,
+            text="Load",
+            width=82,
+            height=34,
+            command=self._browse_cookies,
+        ).pack(side="left")
+
+        self._section_label(sc, "Options")
+        sub_frame = ctk.CTkFrame(sc, fg_color="transparent")
+        sub_frame.pack(fill="x", pady=(0, 8))
+        sub_frame.grid_columnconfigure(1, weight=1)
+        self.subs_var = tk.BooleanVar(value=False)
+        ctk.CTkCheckBox(
+            sub_frame,
+            text="Download subtitles (SRT)",
+            variable=self.subs_var,
+            font=ctk.CTkFont(size=13),
+        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
+        ctk.CTkLabel(
+            sub_frame,
+            text="Language",
+            font=ctk.CTkFont(size=13),
+        ).grid(row=1, column=0, sticky="w", padx=(0, 8))
+        self.sub_lang_var = tk.StringVar(value="en")
+        ctk.CTkComboBox(
+            sub_frame,
+            variable=self.sub_lang_var,
+            values=["en", "es", "fr", "de", "it", "pt", "ja", "ko", "zh", "ru", "ar", "hi"],
+            state="readonly",
+            width=88,
+            height=30,
+        ).grid(row=1, column=1, sticky="w")
+        self.sponsorblock_var = tk.BooleanVar(value=False)
+        ctk.CTkCheckBox(
+            sub_frame,
+            text="Remove sponsors (SponsorBlock)",
+            variable=self.sponsorblock_var,
+            font=ctk.CTkFont(size=13),
+        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
+
+        parallel_frame = ctk.CTkFrame(sc, fg_color="transparent")
+        parallel_frame.pack(fill="x", pady=(0, 8))
+        parallel_frame.grid_columnconfigure(1, weight=1)
+        ctk.CTkLabel(
+            parallel_frame,
+            text="Parallel downloads",
+            font=ctk.CTkFont(size=13),
+        ).grid(row=0, column=0, sticky="w", padx=(0, 10))
+        self.workers_var = tk.StringVar(value=str(DEFAULT_WORKERS))
+        ctk.CTkOptionMenu(
+            parallel_frame,
+            variable=self.workers_var,
+            values=[str(i) for i in range(1, MAX_WORKERS + 1)],
+            width=70,
+            height=30,
+        ).grid(row=0, column=1, sticky="w")
+        ctk.CTkLabel(
+            parallel_frame,
+            text=f"1 = sequential, up to {MAX_WORKERS}",
+            text_color=MUTED_TEXT,
+            font=ctk.CTkFont(size=11),
+        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(3, 0))
+
+        self._build_telegram_section(sc)
+        self._build_action_strip(self._left_panel)
+
+    def _build_telegram_section(self, parent):
+        self.telegram_var = tk.BooleanVar(value=False)
+        self.telegram_token_var = tk.StringVar(
+            value=os.environ.get("TELEGRAM_BOT_TOKEN", ""),
+        )
+        self.telegram_channel_var = tk.StringVar(value="@wing_karaoke")
+        self.telegram_topic_var = tk.StringVar(value="")
+        self.telegram_album_var = tk.StringVar(value="No")
+        self.telegram_workers_var = tk.StringVar(value="5")
+
+        if not upload_folder_to_telegram:
+            return
+
+        self._section_label(parent, "Telegram")
+        self.telegram_frame = ctk.CTkFrame(parent, fg_color="transparent")
+        self.telegram_frame.pack(fill="x", pady=(0, 8))
+        ctk.CTkCheckBox(
+            self.telegram_frame,
+            text="Upload to Telegram after download",
+            variable=self.telegram_var,
+            font=ctk.CTkFont(size=13),
+            command=self._on_telegram_toggle,
+        ).pack(anchor="w")
+
+        self.telegram_opts = ctk.CTkFrame(self.telegram_frame, fg_color="transparent")
+        self.telegram_opts.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(
+            self.telegram_opts,
+            text="Bot token",
+            font=ctk.CTkFont(size=12),
+        ).grid(row=0, column=0, sticky="w", padx=(0, 8), pady=(8, 3))
+        ctk.CTkEntry(
+            self.telegram_opts,
+            textvariable=self.telegram_token_var,
+            height=30,
+            placeholder_text="Or set TELEGRAM_BOT_TOKEN",
+        ).grid(row=0, column=1, sticky="ew", pady=(8, 3))
+        ctk.CTkLabel(
+            self.telegram_opts,
+            text="Channel",
+            font=ctk.CTkFont(size=12),
+        ).grid(row=1, column=0, sticky="w", padx=(0, 8), pady=3)
+        ctk.CTkEntry(
+            self.telegram_opts,
+            textvariable=self.telegram_channel_var,
+            height=30,
+            placeholder_text="@channel",
+        ).grid(row=1, column=1, sticky="ew", pady=3)
+        ctk.CTkLabel(
+            self.telegram_opts,
+            text="Topic ID",
+            font=ctk.CTkFont(size=12),
+        ).grid(row=2, column=0, sticky="w", padx=(0, 8), pady=3)
+        ctk.CTkEntry(
+            self.telegram_opts,
+            textvariable=self.telegram_topic_var,
+            width=110,
+            height=30,
+            placeholder_text="Optional",
+        ).grid(row=2, column=1, sticky="w", pady=3)
+        ctk.CTkLabel(
+            self.telegram_opts,
+            text="Albums",
+            font=ctk.CTkFont(size=12),
+        ).grid(row=3, column=0, sticky="w", padx=(0, 8), pady=3)
+        ctk.CTkOptionMenu(
+            self.telegram_opts,
+            variable=self.telegram_album_var,
+            values=["No", "5 per message", "10 per message"],
+            width=150,
+            height=30,
+        ).grid(row=3, column=1, sticky="w", pady=3)
+        ctk.CTkLabel(
+            self.telegram_opts,
+            text="Workers",
+            font=ctk.CTkFont(size=12),
+        ).grid(row=4, column=0, sticky="w", padx=(0, 8), pady=3)
+        ctk.CTkOptionMenu(
+            self.telegram_opts,
+            variable=self.telegram_workers_var,
+            values=[str(i) for i in range(1, 17)],
+            width=70,
+            height=30,
+        ).grid(row=4, column=1, sticky="w", pady=3)
+        self._on_telegram_toggle()
+
+    def _build_action_strip(self, parent):
+        actions = ctk.CTkFrame(parent, fg_color=PANEL_ALT_BG, corner_radius=8)
+        actions.grid(row=1, column=0, sticky="ew", padx=12, pady=(0, 12))
+        actions.grid_columnconfigure(0, weight=1, uniform="actions")
+        actions.grid_columnconfigure(1, weight=1, uniform="actions")
+
+        self.download_btn = ctk.CTkButton(
+            actions,
+            text="Download",
+            height=36,
+            command=self._start_download,
+            fg_color="#2563eb",
+            hover_color="#1d4ed8",
+        )
+        self.download_btn.grid(row=0, column=0, sticky="ew", padx=(10, 5), pady=(10, 6))
+        ctk.CTkButton(
+            actions,
+            text="Add Queue",
+            height=36,
+            command=self._add_to_queue,
+            fg_color="#64748b",
+            hover_color="#475569",
+        ).grid(row=0, column=1, sticky="ew", padx=(5, 10), pady=(10, 6))
+        self.cancel_btn = ctk.CTkButton(
+            actions,
+            text="Cancel",
+            height=34,
+            command=self._cancel_download,
+            state="disabled",
+            fg_color="#dc2626",
+            hover_color="#b91c1c",
+        )
+        self.cancel_btn.grid(row=1, column=0, sticky="ew", padx=(10, 5), pady=(0, 6))
+        self.retry_btn = ctk.CTkButton(
+            actions,
+            text="Retry Failed",
+            height=34,
+            command=self._retry_failed,
+            state="disabled",
+            fg_color="#d97706",
+            hover_color="#b45309",
+        )
+        self.retry_btn.grid(row=1, column=1, sticky="ew", padx=(5, 10), pady=(0, 6))
+        self.open_folder_btn = ctk.CTkButton(
+            actions,
+            text="Open Folder",
+            height=34,
+            command=self._open_folder,
+            state="disabled",
+            fg_color="#059669",
+            hover_color="#047857",
+        )
+        self.open_folder_btn.grid(row=2, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 8))
+
+        stats_frame = ctk.CTkFrame(actions, fg_color="transparent")
+        stats_frame.grid(row=3, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 4))
+        stats_frame.grid_columnconfigure(0, weight=1)
+        self.stats_var = tk.StringVar(value="")
+        ctk.CTkLabel(
+            stats_frame,
+            textvariable=self.stats_var,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            anchor="w",
+        ).grid(row=0, column=0, sticky="w")
+        self.speed_var = tk.StringVar(value="")
+        ctk.CTkLabel(
+            stats_frame,
+            textvariable=self.speed_var,
+            font=ctk.CTkFont(size=12),
+            text_color=("#1d4ed8", "#60a5fa"),
+            anchor="e",
+        ).grid(row=0, column=1, sticky="e")
+
+        self.overall_progress = ctk.CTkProgressBar(actions, height=8)
+        self.overall_progress.grid(row=4, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 10))
+        self.overall_progress.set(0)
+
+    def _build_workspace(self, parent):
+        workspace = ctk.CTkFrame(parent, fg_color=PANEL_BG, corner_radius=8)
+        workspace.grid(row=0, column=1, sticky="nsew")
+        workspace.grid_columnconfigure(0, weight=1)
+        workspace.grid_rowconfigure(0, weight=1)
+
+        self.tabview = ctk.CTkTabview(workspace, fg_color=PANEL_BG, corner_radius=8)
+        self.tabview.grid(row=0, column=0, sticky="nsew", padx=8, pady=8)
+        for name in ("Progress", "Log", "Summary", "Queue", "History"):
+            self.tabview.add(name)
+
+        tab_prog = self.tabview.tab("Progress")
+        tab_prog.grid_columnconfigure(0, weight=1)
+        tab_prog.grid_rowconfigure(0, weight=1)
+        self.downloads_scroll = ctk.CTkScrollableFrame(
+            tab_prog,
+            fg_color="transparent",
+            corner_radius=0,
+            **self._scrollbar_kwargs(),
+        )
+        self.downloads_scroll.grid(row=0, column=0, sticky="nsew", padx=4, pady=4)
+        self._rows_container = ctk.CTkFrame(self.downloads_scroll, fg_color="transparent")
+        self._rows_container.pack(fill="x", expand=True)
+        ctk.CTkLabel(
+            tab_prog,
+            text="Per-item progress above - technical output on the Log tab.",
+            font=ctk.CTkFont(size=11),
+            text_color=("gray40", "#8899A8"),
+        ).grid(row=1, column=0, sticky="w", padx=6, pady=(0, 4))
+
+        self.log_text = ctk.CTkTextbox(
+            self.tabview.tab("Log"),
+            state="disabled",
+            font=ctk.CTkFont(family="Consolas", size=12),
+        )
+        self.log_text.pack(fill="both", expand=True, padx=4, pady=4)
+
+        tab_sum = self.tabview.tab("Summary")
+        tab_sum.grid_columnconfigure(0, weight=1)
+        tab_sum.grid_rowconfigure(0, weight=1)
+        tab_sum.grid_rowconfigure(1, weight=2)
+        self.summary_rows_scroll = ctk.CTkScrollableFrame(
+            tab_sum,
+            fg_color="transparent",
+            corner_radius=0,
+            **self._scrollbar_kwargs(),
+        )
+        self.summary_rows_scroll.grid(row=0, column=0, sticky="nsew", padx=4, pady=(4, 2))
+        self._summary_rows_inner = ctk.CTkFrame(self.summary_rows_scroll, fg_color="transparent")
+        self._summary_rows_inner.pack(fill="x", expand=True)
+        self.summary_text = ctk.CTkTextbox(
+            tab_sum,
+            state="disabled",
+            font=ctk.CTkFont(family="Consolas", size=12),
+        )
+        self.summary_text.grid(row=1, column=0, sticky="nsew", padx=4, pady=(2, 4))
+
+        tab_queue = self.tabview.tab("Queue")
+        queue_frame = ctk.CTkFrame(tab_queue, fg_color="transparent")
+        queue_frame.pack(fill="both", expand=True)
+        queue_frame.grid_columnconfigure(0, weight=1)
+        queue_frame.grid_rowconfigure(1, weight=1)
+        ctk.CTkLabel(
+            queue_frame,
+            text="Queued URLs (downloaded one after another):",
+            font=ctk.CTkFont(size=13),
+        ).grid(row=0, column=0, sticky="w")
+        self.queue_text = ctk.CTkTextbox(
+            queue_frame,
+            state="disabled",
+            font=ctk.CTkFont(family="Consolas", size=11),
+        )
+        self.queue_text.grid(row=1, column=0, sticky="nsew", pady=(4, 8))
+        qbtn_frame = ctk.CTkFrame(queue_frame, fg_color="transparent")
+        qbtn_frame.grid(row=2, column=0, sticky="ew")
+        ctk.CTkButton(
+            qbtn_frame,
+            text="Start Queue",
+            width=100,
+            command=self._start_queue,
+        ).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(
+            qbtn_frame,
+            text="Clear Queue",
+            width=100,
+            fg_color="#b91c1c",
+            hover_color="#991b1b",
+            command=self._clear_queue,
+        ).pack(side="left")
+
+        tab_hist = self.tabview.tab("History")
+        hist_frame = ctk.CTkFrame(tab_hist, fg_color="transparent")
+        hist_frame.pack(fill="both", expand=True)
+        hist_frame.grid_columnconfigure(0, weight=1)
+        hist_frame.grid_rowconfigure(0, weight=1)
+        self.history_text = ctk.CTkTextbox(
+            hist_frame,
+            state="disabled",
+            font=ctk.CTkFont(family="Consolas", size=11),
+        )
+        self.history_text.grid(row=0, column=0, sticky="nsew")
+        hist_btn_frame = ctk.CTkFrame(hist_frame, fg_color="transparent")
+        hist_btn_frame.grid(row=1, column=0, sticky="ew", pady=(4, 0))
+        ctk.CTkButton(
+            hist_btn_frame,
+            text="Refresh",
+            width=80,
+            command=self._refresh_history,
+        ).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(
+            hist_btn_frame,
+            text="Clear history",
+            width=100,
+            fg_color="#b91c1c",
+            hover_color="#991b1b",
+            command=self._clear_history,
+        ).pack(side="left")
+
+    def _build_workbench(self):
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(0, weight=1)
+        self.bind("<Configure>", self._on_self_configure)
+
+        self._content = ctk.CTkFrame(self, fg_color="transparent")
+        self._content.grid(row=0, column=0, sticky="nsew", padx=16, pady=0)
+        self._content.grid_columnconfigure(0, weight=1)
+        self._content.grid_rowconfigure(1, weight=1)
+
+        self._build_header(self._content)
+
+        body = ctk.CTkFrame(self._content, fg_color="transparent")
+        body.grid(row=1, column=0, sticky="nsew", pady=(0, 16))
+        body.grid_columnconfigure(0, weight=0)
+        body.grid_columnconfigure(1, weight=1)
+        body.grid_rowconfigure(0, weight=1)
+        self._build_left_controls(body)
+        self._build_workspace(body)
+        self.after_idle(self._configure_dynamic_wraps)
+
+    def _set_ffmpeg_status(self, status: dict):
+        if not getattr(self, "ffmpeg_status_var", None):
+            return
+        if status.get("ready"):
+            version = status.get("version") or "ready"
+            version = version.replace("ffmpeg version ", "FFmpeg ")
+            if len(version) > 52:
+                version = version[:49] + "..."
+            self.ffmpeg_status_var.set(version)
+        else:
+            self.ffmpeg_status_var.set("FFmpeg: missing")
+
+    def _check_ffmpeg_health(self):
+        def check():
+            maybe_refresh_ffmpeg(self._writable_root)
+            status = get_ffmpeg_status()
+            try:
+                self.after(0, lambda: self._set_ffmpeg_status(status))
+            except (RuntimeError, tk.TclError):
+                pass
+
+        threading.Thread(target=check, daemon=True).start()
 
     def _build_ui(self):
+        self._build_workbench()
+        return
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(0, weight=0)
         self.grid_rowconfigure(1, weight=0)
@@ -229,7 +893,9 @@ class MainWindow(ctk.CTkFrame):
 
         # Scrollable settings (URL → workers); height adjusted on resize
         self.settings_scroll = ctk.CTkScrollableFrame(
-            self, fg_color="transparent", corner_radius=0, height=280,
+            self, fg_color=PANEL_BG, corner_radius=8, height=250,
+            scrollbar_button_color=("#CBD5E1", "#334155"),
+            scrollbar_button_hover_color=("#94A3B8", "#475569"),
         )
         self.settings_scroll.grid(row=1, column=0, sticky="nsew", padx=15, pady=(0, 6))
         sc = self.settings_scroll
@@ -257,7 +923,7 @@ class MainWindow(ctk.CTkFrame):
             command=self._fetch_preview,
         ).pack(side="left")
 
-        self.preview_frame = ctk.CTkFrame(sc, fg_color=("gray90", "gray17"), corner_radius=6)
+        self.preview_frame = ctk.CTkFrame(sc, fg_color=PANEL_ALT_BG, corner_radius=8)
         self.preview_frame.pack(fill="x", pady=(0, 8))
         self.preview_inner = ctk.CTkFrame(self.preview_frame, fg_color="transparent")
         self.preview_inner.pack(fill="x", padx=8, pady=8)
@@ -345,14 +1011,15 @@ class MainWindow(ctk.CTkFrame):
 
         sub_frame = ctk.CTkFrame(sc, fg_color="transparent")
         sub_frame.pack(fill="x", pady=(0, 6))
+        sub_frame.grid_columnconfigure(4, weight=1)
         self.subs_var = tk.BooleanVar(value=False)
         ctk.CTkCheckBox(
             sub_frame, text="Download subtitles (SRT)", variable=self.subs_var,
             font=ctk.CTkFont(size=13),
-        ).pack(side="left", padx=(0, 12))
+        ).grid(row=0, column=0, sticky="w", padx=(0, 12), pady=(0, 4))
         ctk.CTkLabel(
             sub_frame, text="Language:", font=ctk.CTkFont(size=13),
-        ).pack(side="left", padx=(0, 6))
+        ).grid(row=0, column=1, sticky="w", padx=(0, 6), pady=(0, 4))
         self.sub_lang_var = tk.StringVar(value="en")
         sub_lang_options = [
             "en", "es", "fr", "de", "it", "pt", "ja", "ko", "zh", "ru", "ar", "hi",
@@ -360,12 +1027,12 @@ class MainWindow(ctk.CTkFrame):
         ctk.CTkComboBox(
             sub_frame, variable=self.sub_lang_var,
             values=sub_lang_options, state="readonly", width=80,
-        ).pack(side="left", padx=(0, 16))
+        ).grid(row=0, column=2, sticky="w", padx=(0, 16), pady=(0, 4))
         self.sponsorblock_var = tk.BooleanVar(value=False)
         ctk.CTkCheckBox(
             sub_frame, text="Remove sponsors (SponsorBlock)", variable=self.sponsorblock_var,
             font=ctk.CTkFont(size=13),
-        ).pack(side="left")
+        ).grid(row=1, column=0, columnspan=5, sticky="w")
 
         parallel_frame = ctk.CTkFrame(sc, fg_color="transparent")
         parallel_frame.pack(fill="x", pady=(0, 8))
@@ -379,7 +1046,7 @@ class MainWindow(ctk.CTkFrame):
         ).pack(side="left", padx=(0, 8))
         ctk.CTkLabel(
             parallel_frame, text=f"(1 = sequential, up to {MAX_WORKERS})",
-            text_color=("gray50", "#AAB0B8"), font=ctk.CTkFont(size=11),
+            text_color=MUTED_TEXT, font=ctk.CTkFont(size=11),
         ).pack(side="left")
 
         # Telegram (same vars; UI lives in tab — built after tabview exists)
@@ -399,30 +1066,30 @@ class MainWindow(ctk.CTkFrame):
         btn_frame = ctk.CTkFrame(runtime, fg_color="transparent")
         btn_frame.pack(fill="x", pady=(2, 4))
         self.download_btn = ctk.CTkButton(
-            btn_frame, text="Download", width=120, height=36,
+            btn_frame, text="Download", width=108, height=36,
             command=self._start_download,
             fg_color="#2563eb", hover_color="#1d4ed8",
         )
-        self.download_btn.pack(side="left", padx=(0, 8))
+        self.download_btn.pack(side="left", padx=(0, 6))
         ctk.CTkButton(
-            btn_frame, text="Add to Queue", width=100, height=36,
+            btn_frame, text="Add Queue", width=96, height=36,
             command=self._add_to_queue,
             fg_color="#64748b", hover_color="#475569",
-        ).pack(side="left", padx=(0, 8))
+        ).pack(side="left", padx=(0, 6))
         self.cancel_btn = ctk.CTkButton(
-            btn_frame, text="Cancel", width=100, height=36,
+            btn_frame, text="Cancel", width=84, height=36,
             command=self._cancel_download, state="disabled",
             fg_color="#dc2626", hover_color="#b91c1c",
         )
-        self.cancel_btn.pack(side="left", padx=(0, 8))
+        self.cancel_btn.pack(side="left", padx=(0, 6))
         self.retry_btn = ctk.CTkButton(
-            btn_frame, text="Retry Failed", width=110, height=36,
+            btn_frame, text="Retry Failed", width=104, height=36,
             command=self._retry_failed, state="disabled",
             fg_color="#d97706", hover_color="#b45309",
         )
-        self.retry_btn.pack(side="left", padx=(0, 8))
+        self.retry_btn.pack(side="left", padx=(0, 6))
         self.open_folder_btn = ctk.CTkButton(
-            btn_frame, text="Open Folder", width=110, height=36,
+            btn_frame, text="Open Folder", width=96, height=36,
             command=self._open_folder, state="disabled",
             fg_color="#059669", hover_color="#047857",
         )
@@ -446,7 +1113,7 @@ class MainWindow(ctk.CTkFrame):
         self.overall_progress.pack(fill="x", pady=(2, 2))
         self.overall_progress.set(0)
 
-        self.tabview = ctk.CTkTabview(self)
+        self.tabview = ctk.CTkTabview(self, fg_color=PANEL_BG, corner_radius=8)
         self.tabview.grid(row=3, column=0, sticky="nsew", padx=15, pady=(0, 4))
         self.tabview.add("Progress")
         self.tabview.add("Log")
@@ -542,71 +1209,12 @@ class MainWindow(ctk.CTkFrame):
             fg_color="#b91c1c", hover_color="#991b1b", command=self._clear_history,
         ).pack(side="left")
 
-        if upload_folder_to_telegram:
-            self.tabview.add("Upload to Telegram")
-            tg_tab = self.tabview.tab("Upload to Telegram")
-            tg_wrap = ctk.CTkScrollableFrame(tg_tab, fg_color="transparent", corner_radius=0)
-            tg_wrap.pack(fill="both", expand=True)
-            self.telegram_frame = ctk.CTkFrame(
-                tg_wrap, fg_color=("gray90", "gray20"), corner_radius=6,
-            )
-            self.telegram_frame.pack(fill="x", pady=(0, 8))
-            tg_inner = ctk.CTkFrame(self.telegram_frame, fg_color="transparent")
-            tg_inner.pack(fill="x", padx=10, pady=8)
-            ctk.CTkCheckBox(
-                tg_inner, text="Upload to Telegram after download",
-                variable=self.telegram_var, font=ctk.CTkFont(size=13),
-                command=self._on_telegram_toggle,
-            ).pack(anchor="w")
-            self.telegram_opts = ctk.CTkFrame(tg_inner, fg_color="transparent")
-            self.telegram_opts.pack(fill="x", pady=(6, 0))
-            ctk.CTkLabel(
-                self.telegram_opts, text="Bot token:", font=ctk.CTkFont(size=12),
-            ).grid(row=0, column=0, sticky="w", padx=(0, 6), pady=2)
-            ctk.CTkEntry(
-                self.telegram_opts, textvariable=self.telegram_token_var,
-                width=280, height=28, placeholder_text="Or set TELEGRAM_BOT_TOKEN",
-            ).grid(row=0, column=1, sticky="ew", padx=(0, 8), pady=2)
-            ctk.CTkLabel(
-                self.telegram_opts, text="Channel:", font=ctk.CTkFont(size=12),
-            ).grid(row=1, column=0, sticky="w", padx=(0, 6), pady=2)
-            ctk.CTkEntry(
-                self.telegram_opts, textvariable=self.telegram_channel_var,
-                width=180, height=28, placeholder_text="@channel",
-            ).grid(row=1, column=1, sticky="w", padx=(0, 8), pady=2)
-            ctk.CTkLabel(
-                self.telegram_opts, text="Topic ID (folder):",
-                font=ctk.CTkFont(size=12),
-            ).grid(row=2, column=0, sticky="w", padx=(0, 6), pady=2)
-            ctk.CTkEntry(
-                self.telegram_opts, textvariable=self.telegram_topic_var,
-                width=100, height=28, placeholder_text="Optional",
-            ).grid(row=2, column=1, sticky="w", padx=(0, 8), pady=2)
-            ctk.CTkLabel(
-                self.telegram_opts, text="Group as albums:",
-                font=ctk.CTkFont(size=12),
-            ).grid(row=3, column=0, sticky="w", padx=(0, 6), pady=2)
-            ctk.CTkOptionMenu(
-                self.telegram_opts, variable=self.telegram_album_var,
-                values=["No", "5 per message", "10 per message"], width=140,
-            ).grid(row=3, column=1, sticky="w", padx=(0, 8), pady=2)
-            ctk.CTkLabel(
-                self.telegram_opts, text="Upload workers:",
-                font=ctk.CTkFont(size=12),
-            ).grid(row=4, column=0, sticky="w", padx=(0, 6), pady=2)
-            ctk.CTkOptionMenu(
-                self.telegram_opts, variable=self.telegram_workers_var,
-                values=[str(i) for i in range(1, 17)], width=60,
-            ).grid(row=4, column=1, sticky="w", padx=(0, 8), pady=2)
-            self.telegram_opts.grid_columnconfigure(1, weight=1)
-            self._on_telegram_toggle()
-
         footer = ctk.CTkFrame(self, fg_color="transparent")
         footer.grid(row=4, column=0, sticky="ew", padx=15, pady=(2, 8))
         self.version_var = tk.StringVar(value=f"yt-dlp: {get_current_version()}")
         ctk.CTkLabel(
             footer, textvariable=self.version_var,
-            font=ctk.CTkFont(size=11), text_color=("gray50", "#AAB0B8"),
+            font=ctk.CTkFont(size=11), text_color=MUTED_TEXT,
         ).pack(side="left")
         ctk.CTkButton(
             footer, text="Update yt-dlp", width=100, height=28,
@@ -640,6 +1248,11 @@ class MainWindow(ctk.CTkFrame):
         if not getattr(self, "telegram_opts", None):
             return
         enabled = self.telegram_var.get()
+        if enabled:
+            if not self.telegram_opts.winfo_manager():
+                self.telegram_opts.pack(fill="x", pady=(8, 0))
+        else:
+            self.telegram_opts.pack_forget()
         for child in self.telegram_opts.winfo_children():
             if isinstance(child, ctk.CTkLabel):
                 continue
@@ -1288,13 +1901,6 @@ def _patch_ctk_root_drag_drop(root: ctk.CTk) -> bool:
 
 
 def run(writable_root: str = None):
-    root = ctk.CTk()
-    use_dnd = False
-    try:
-        use_dnd = _patch_ctk_root_drag_drop(root)
-    except Exception:
-        use_dnd = False
-
     ctk.set_appearance_mode("dark")
     ctk.set_default_color_theme("blue")
 
@@ -1304,9 +1910,30 @@ def run(writable_root: str = None):
     ):
         if widget_type in ctk.ThemeManager.theme:
             ctk.ThemeManager.theme[widget_type]["text_color"] = _text
+
+    root = ctk.CTk()
+    try:
+        root.configure(fg_color=APP_BG)
+    except Exception:
+        pass
+
+    use_dnd = False
+    try:
+        use_dnd = _patch_ctk_root_drag_drop(root)
+    except Exception:
+        use_dnd = False
+
     root.title("YouTube Downloader")
-    root.geometry("780x660")
-    root.minsize(920, 600)
+    screen_w = root.winfo_screenwidth()
+    screen_h = root.winfo_screenheight()
+    usable_w = max(1120, screen_w - 80)
+    usable_h = max(640, screen_h - 80)
+    default_w = min(1280, usable_w)
+    default_h = min(720, usable_h)
+    min_w = 1120
+    min_h = 640
+    root.geometry(f"{default_w}x{default_h}")
+    root.minsize(min_w, min_h)
     if getattr(sys, "frozen", False):
         base = sys._MEIPASS
     else:

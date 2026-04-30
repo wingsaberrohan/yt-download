@@ -290,6 +290,7 @@ def get_video_preview(url: str) -> Optional[dict]:
 
 DEFAULT_WORKERS = 3
 MAX_WORKERS = 8
+FFMPEG_CHECK_INTERVAL_SECONDS = 7 * 24 * 60 * 60
 
 
 def _download_single_track(
@@ -585,6 +586,40 @@ def check_ffmpeg() -> bool:
     return shutil.which("ffmpeg") is not None
 
 
+def get_ffmpeg_status() -> dict:
+    import shutil
+    import subprocess
+
+    path = shutil.which("ffmpeg")
+    status = {
+        "ready": bool(path),
+        "path": path or "",
+        "version": "",
+        "error": "",
+    }
+    if not path:
+        status["error"] = "FFmpeg was not found on PATH"
+        return status
+
+    try:
+        proc = subprocess.run(
+            [path, "-version"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        first_line = (proc.stdout or proc.stderr or "").splitlines()
+        if first_line:
+            status["version"] = first_line[0].strip()
+        status["ready"] = proc.returncode == 0
+        if proc.returncode != 0:
+            status["error"] = (proc.stderr or "FFmpeg version check failed").strip()
+    except Exception as exc:
+        status["ready"] = False
+        status["error"] = str(exc)
+    return status
+
+
 def setup_local_ffmpeg(project_root: str) -> bool:
     import sys
     import glob
@@ -622,15 +657,78 @@ def setup_local_ffmpeg(project_root: str) -> bool:
     return False
 
 
-def setup_imageio_ffmpeg() -> bool:
+def setup_imageio_ffmpeg(writable_root: str | None = None) -> bool:
     try:
+        import shutil
+        import sys
+
         import imageio_ffmpeg
         exe = imageio_ffmpeg.get_ffmpeg_exe()
         if exe and os.path.isfile(exe):
+            ffmpeg_name = "ffmpeg.exe" if sys.platform == "win32" else "ffmpeg"
             bin_dir = os.path.dirname(exe)
-            path = os.environ.get("PATH", "")
-            os.environ["PATH"] = bin_dir + os.pathsep + path
-            return True
+            target = os.path.join(bin_dir, ffmpeg_name)
+
+            if writable_root:
+                local_bin = os.path.join(writable_root, "imageio_ffmpeg_bin")
+                os.makedirs(local_bin, exist_ok=True)
+                target = os.path.join(local_bin, ffmpeg_name)
+                if (
+                    not os.path.isfile(target)
+                    or os.path.getsize(exe) != os.path.getsize(target)
+                    or os.path.getmtime(exe) > os.path.getmtime(target) + 1
+                ):
+                    shutil.copy2(exe, target)
+                bin_dir = local_bin
+            elif not os.path.isfile(target):
+                shutil.copy2(exe, target)
+
+            if os.path.isfile(target):
+                path = os.environ.get("PATH", "")
+                os.environ["PATH"] = bin_dir + os.pathsep + path
+                return True
     except Exception:
         pass
     return False
+
+
+def maybe_refresh_ffmpeg(writable_root: str, interval_seconds: int = FFMPEG_CHECK_INTERVAL_SECONDS) -> bool:
+    """Periodically refresh the local ffmpeg.exe copy from imageio-ffmpeg."""
+    import json
+    import time
+
+    state_dir = os.path.join(writable_root, "app_state")
+    state_path = os.path.join(state_dir, "ffmpeg_health.json")
+    now = time.time()
+    due = True
+
+    try:
+        with open(state_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        due = now - float(data.get("last_checked", 0)) >= interval_seconds
+    except Exception:
+        due = True
+
+    if not due:
+        return False
+
+    refreshed = setup_imageio_ffmpeg(writable_root)
+    status = get_ffmpeg_status()
+    try:
+        os.makedirs(state_dir, exist_ok=True)
+        with open(state_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "last_checked": now,
+                    "refreshed": refreshed,
+                    "ready": status.get("ready", False),
+                    "path": status.get("path", ""),
+                    "version": status.get("version", ""),
+                    "error": status.get("error", ""),
+                },
+                f,
+                indent=2,
+            )
+    except Exception:
+        pass
+    return refreshed
