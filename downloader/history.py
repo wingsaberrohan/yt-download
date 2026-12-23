@@ -3,7 +3,7 @@ Download history: SQLite-backed log of completed downloads (title, URL, format, 
 """
 import os
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import List, Optional, Tuple
 
 _HISTORY_DIR_NAME = "download_history"
@@ -39,13 +39,19 @@ def add(
     format_detail: str = "",
     output_dir: str = "",
 ) -> None:
+    add_many(app_root, [(title, url, format_type, format_detail, output_dir)])
+
+
+def add_many(app_root: str, entries) -> None:
+    """Write all tracks completed during one UI refresh in one transaction."""
     path = _db_path(app_root)
     conn = sqlite3.connect(path)
     try:
         _ensure_table(conn)
-        conn.execute(
+        stamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        conn.executemany(
             "INSERT INTO history (title, url, format_type, format_detail, output_dir, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (title or "Unknown", url or "", format_type or "", format_detail or "", output_dir or "", datetime.utcnow().isoformat() + "Z"),
+            [(*entry, stamp) for entry in entries],
         )
         conn.commit()
     finally:

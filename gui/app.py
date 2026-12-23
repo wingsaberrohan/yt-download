@@ -1,36 +1,33 @@
-"""
-Modern CustomTkinter GUI: progress bars, cancel, paste, open folder,
-audio format selection, dark/light toggle, and download speed display.
-"""
-from dataclasses import dataclass
-
+"""Desktop download queue and controls."""
+import io
 import os
-import re
+from pathlib import Path
+from queue import Empty, Queue
+import subprocess
 import sys
-import tempfile
 import threading
+import time
 import tkinter as tk
-import urllib.request
 from tkinter import filedialog, messagebox
-from queue import Empty
+from urllib.parse import urlsplit
+import urllib.request
 
 import customtkinter as ctk
-
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from PIL import Image, ImageOps
 
 from downloader import (
-    start_download, retry_failed,
-    get_ffmpeg_status, maybe_refresh_ffmpeg,
-    FORMAT_AUDIO, FORMAT_MP4, MP4_QUALITIES, AUDIO_FORMATS,
-    PlaylistResult, TrackInfo,
-    MSG_PLAYLIST_INFO, MSG_TRACK_START, MSG_TRACK_PROGRESS,
-    MSG_TRACK_PERCENT, MSG_TRACK_PHASE, MSG_TRACK_DONE, MSG_TRACK_FAILED,
-    MSG_LOG, MSG_FINISHED,
-    DEFAULT_WORKERS, MAX_WORKERS,
-    get_current_version, get_latest_version, update_ytdlp,
-    get_video_preview,
+    AUDIO_FORMATS, DEFAULT_WORKERS, FORMAT_AUDIO, FORMAT_MP4, MAX_WORKERS, MP4_QUALITIES,
+    MSG_FINISHED, MSG_LOG, MSG_PLAYLIST_INFO, MSG_TRACK_DONE, MSG_TRACK_FAILED,
+    MSG_TRACK_PERCENT, MSG_TRACK_PHASE, MSG_TRACK_START,
+    get_current_version, get_ffmpeg_status, get_latest_version, get_video_preview,
+    maybe_refresh_ffmpeg, retry_failed, start_download, update_ytdlp,
 )
-from downloader.history import add as history_add, get_all as history_get_all, clear as history_clear
+from downloader import history
+from .art import (
+    ACCENT, BG, BLUSH, DETAIL, EDGE, GREEN, INK, LINE, MUTED, PAPER, RED, SOFT, WHITE,
+    icon, tray_image,
+)
+from .list_view import TransferList
 
 try:
     from upload_to_telegram import upload_folder_to_telegram
@@ -38,1918 +35,891 @@ except ImportError:
     upload_folder_to_telegram = None
 
 
-APP_BG = ("#F8FAFC", "#0F172A")
-PANEL_BG = ("#FFFFFF", "#111827")
-PANEL_ALT_BG = ("#E2E8F0", "#1E293B")
-MUTED_TEXT = ("#475569", "#AAB0B8")
-
-
-def is_supported_url(text: str) -> bool:
-    """Accept any http/https URL (yt-dlp supports 1800+ sites)."""
-    if not text or not text.strip():
+def is_supported_url(text):
+    try:
+        url = urlsplit(text)
+        return url.scheme in {"http", "https"} and bool(url.hostname)
+    except ValueError:
         return False
-    s = text.strip()
-    return s.startswith("http://") or s.startswith("https://")
 
 
-def _fmt_mb_pair(downloaded: int | None, total: int | None) -> str:
-    if downloaded is None:
-        return ""
-    if total and total > 0:
-        return f"{downloaded / 1_048_576:.1f} / {total / 1_048_576:.1f} MB"
-    if downloaded > 0:
-        return f"{downloaded / 1_048_576:.1f} MB"
-    return ""
+def _size(value):
+    for unit in ("B", "KB", "MB", "GB"):
+        if value < 1024 or unit == "GB":
+            return f"{value:.1f} {unit}" if value else "0 MB"
+        value /= 1024
 
 
-@dataclass
-class _TrackRowUI:
-    """One row in the per-track downloads list."""
-    frame: ctk.CTkFrame
-    title_lbl: ctk.CTkLabel
-    meta_lbl: ctk.CTkLabel
-    status_lbl: ctk.CTkLabel
-    bytes_lbl: ctk.CTkLabel
-    bar: ctk.CTkProgressBar
+def _font(size=14, bold=False):
+    return ctk.CTkFont(family="Segoe UI", size=size, weight="bold" if bold else "normal")
 
-    def set_queued(self) -> None:
-        self.status_lbl.configure(text="Queued")
-        self.bar.set(0)
-        self.bytes_lbl.configure(text="")
 
-    def set_downloading(self, speed_str: str = "") -> None:
-        t = "Downloading"
-        if speed_str:
-            t = f"Downloading — {speed_str}"
-        self.status_lbl.configure(text=t)
+def _label(master, text, size=14, color=INK, bold=False, **kwargs):
+    return ctk.CTkLabel(master, text=text, text_color=color, font=_font(size, bold),
+                        height=22, **kwargs)
 
-    def update_progress(
-        self,
-        pct: float,
-        speed_str: str,
-        downloaded: int | None,
-        total: int | None,
-    ) -> None:
-        self.bar.set(pct)
-        if speed_str:
-            self.status_lbl.configure(text=f"Downloading — {speed_str}")
-        else:
-            self.status_lbl.configure(text="Downloading")
-        self.bytes_lbl.configure(text=_fmt_mb_pair(downloaded, total))
 
-    def set_phase(self, phase: str) -> None:
-        self.status_lbl.configure(text=phase)
+def _button(master, text, command, glyph=None, *, width=0, height=36, style="flat", color=None):
+    primary = style == "primary"
+    color = color or (WHITE if primary else DETAIL)
+    return ctk.CTkButton(
+        master, text=text, command=command, width=width, height=height,
+        image=icon(glyph, 18, color) if glyph else None,
+        font=_font(14 if primary else 13, True), corner_radius=8,
+        fg_color=ACCENT if primary else PAPER if style == "outline" else "transparent",
+        hover_color="#C61D32" if primary else SOFT,
+        border_width=1 if style == "outline" else 0, border_color=EDGE,
+        text_color=color, text_color_disabled=MUTED, border_spacing=5,
+    )
 
-    def set_done(self) -> None:
-        self.status_lbl.configure(text="Done")
-        self.bar.set(1.0)
 
-    def set_failed(self, err: str) -> None:
-        short = err if len(err) <= 100 else err[:97] + "…"
-        self.status_lbl.configure(text=f"Failed: {short}")
-        self.bar.set(0)
+def _choice(parent, variable, values, width=158):
+    return ctk.CTkComboBox(
+        parent, variable=variable, values=values, width=width, height=36,
+        state="readonly", corner_radius=8, border_width=1, border_color=EDGE,
+        fg_color=PAPER, button_color=SOFT, button_hover_color=LINE, text_color=INK,
+        font=_font(13), dropdown_font=_font(13), dropdown_fg_color=PAPER,
+        dropdown_text_color=INK, dropdown_hover_color=SOFT,
+    )
+
+
+def _frame(parent, color="transparent"):
+    return ctk.CTkFrame(parent, fg_color=color, bg_color=color, corner_radius=0, width=1, height=1)
+
+
+def _card(parent):
+    return ctk.CTkFrame(parent, fg_color=PAPER, border_color=LINE, border_width=1, corner_radius=15)
 
 
 class MainWindow(ctk.CTkFrame):
-    def __init__(self, parent, writable_root: str = None):
-        super().__init__(parent, fg_color="transparent")
-        self._writable_root = writable_root or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-
-        self._msg_queue = None
-        self._poll_id = None
-        self._cancel_event = None
-        self._playlist_result: PlaylistResult = None
-        self._running = False
+    def __init__(self, parent, writable_root=None):
+        super().__init__(parent, fg_color=BG, corner_radius=0)
+        self._writable_root = writable_root or str(Path(__file__).resolve().parents[1])
+        self._running = self._telegram_uploading = False
+        self._cancel_event = self._playlist_result = None
         self._download_queue = []
-        self._queue_running = False
-        self._telegram_uploading = False
-        self._scroll_resize_job = None
-        self._track_rows: dict[int, _TrackRowUI] = {}
-
+        self._recent = []
+        self._active = {}
+        self._tab = "Downloads"
+        self._settings = None
+        self._preview_job = 0
+        self._callbacks = Queue()
+        self._job_options = {}
+        self._init_vars()
         self._build_ui()
+        self._select_tab("Downloads")
+        self.after(100, self._dispatch)
         self.after(300, self._check_ffmpeg_health)
         self.after(800, self._check_ytdlp_update_available)
-        self._refresh_history()
-        self.after(150, lambda: self.url_entry.focus_set())
+        modifier = "Command" if sys.platform == "darwin" else "Control"
+        parent.bind(f"<{modifier}-l>", self._focus_url)
 
-    def _refresh_history(self):
-        try:
-            rows = history_get_all(self._writable_root)
-            self.history_text.configure(state="normal")
-            self.history_text.delete("1.0", "end")
-            if not rows:
-                self.history_text.insert("end", "No download history yet.\n")
-            else:
-                for r in rows:
-                    _id, title, url, fmt_type, fmt_detail, out_dir, created = r
-                    date_str = created[:10] if len(created) >= 10 else created
-                    self.history_text.insert("end", f"{date_str}  |  {fmt_type} ({fmt_detail})\n  {title}\n  {url}\n\n")
-            self.history_text.configure(state="disabled")
-        except Exception:
-            pass
-
-    def _clear_history(self):
-        if messagebox.askyesno("Clear history", "Delete all download history?"):
-            try:
-                history_clear(self._writable_root)
-                self._refresh_history()
-            except Exception as e:
-                messagebox.showerror("Error", str(e))
-
-    def _check_ytdlp_update_available(self):
-        def _version_tuple(v: str):
-            try:
-                return tuple(int(x) for x in v.strip().split(".")[:4])
-            except Exception:
-                return (0,)
-
-        def check():
-            latest = get_latest_version()
-            if latest is None:
-                return
-            current = get_current_version()
-            if not latest or not current or latest == current:
-                return
-            if _version_tuple(latest) > _version_tuple(current):
-                try:
-                    self.after(0, lambda: self.version_var.set(
-                        f"yt-dlp: {current}  (update {latest} available)"
-                    ))
-                except (RuntimeError, tk.TclError):
-                    pass
-        threading.Thread(target=check, daemon=True).start()
-
-    @staticmethod
-    def _resolve_icon():
-        if getattr(sys, "frozen", False):
-            base = sys._MEIPASS
-        else:
-            base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        ico = os.path.join(base, "icon.ico")
-        return ico if os.path.isfile(ico) else None
-
-    def _schedule_settings_scroll_height(self, _event=None):
-        """Resize settings panel height so tabview keeps most vertical space (small screens)."""
-        if self._scroll_resize_job:
-            try:
-                self.after_cancel(self._scroll_resize_job)
-            except Exception:
-                pass
-        self._scroll_resize_job = self.after(100, self._resize_settings_scroll)
-
-    def _resize_settings_scroll(self):
-        self._scroll_resize_job = None
-        try:
-            h = self.winfo_height()
-            if h < 200:
-                return
-            # ~30% of window, clamped — leaves ~40%+ for tabs + chrome on ~820px height
-            if h < 560:
-                sh = max(110, min(175, int(h * 0.30)))
-            else:
-                sh = max(140, min(340, int(h * 0.34)))
-            self.settings_scroll.configure(height=sh)
-            if getattr(self, "preview_title_label", None):
-                self.preview_title_label.configure(
-                    wraplength=max(220, self.winfo_width() - 245)
-                )
-        except Exception:
-            pass
-
-    def _on_self_configure(self, event):
-        if event.widget is not self:
-            return
-        try:
-            width = self._logical_window_width()
-            side_pad = max(16, (width - 1800) // 2)
-            if getattr(self, "_content", None):
-                self._content.grid_configure(padx=side_pad)
-            if getattr(self, "_left_panel", None):
-                self._left_panel.configure(width=self._left_pane_width(width))
-            self._configure_dynamic_wraps()
-        except Exception:
-            pass
-
-    @staticmethod
-    def _left_pane_width(window_width: int) -> int:
-        if window_width >= 1600:
-            return 500
-        if window_width >= 1280:
-            return 460
-        return 420
-
-    def _logical_window_width(self) -> int:
-        width = self.winfo_width()
-        try:
-            scaling = ctk.ScalingTracker.get_widget_scaling(self) or 1
-            width = int(width / scaling)
-        except Exception:
-            pass
-        return width
-
-    @staticmethod
-    def _scrollbar_kwargs() -> dict:
-        return {
-            "scrollbar_button_color": ("#CBD5E1", "#334155"),
-            "scrollbar_button_hover_color": ("#94A3B8", "#475569"),
-        }
-
-    def _configure_dynamic_wraps(self):
-        left_width = self._left_pane_width(self._logical_window_width())
-        if getattr(self, "preview_title_label", None):
-            self.preview_title_label.configure(wraplength=max(190, left_width - 195))
-
-    def _section_label(self, parent, text: str):
-        ctk.CTkLabel(
-            parent,
-            text=text,
-            font=ctk.CTkFont(size=12, weight="bold"),
-            text_color=("#334155", "#CBD5E1"),
-        ).pack(anchor="w", pady=(12, 4))
-
-    def _build_header(self, parent):
-        header = ctk.CTkFrame(parent, fg_color="transparent")
-        header.grid(row=0, column=0, sticky="ew", pady=(12, 8))
-        header.grid_columnconfigure(0, weight=1)
-        header.grid_columnconfigure(1, weight=0)
-
-        title_group = ctk.CTkFrame(header, fg_color="transparent")
-        title_group.grid(row=0, column=0, sticky="w")
-        ctk.CTkLabel(
-            title_group,
-            text="YouTube Downloader",
-            font=ctk.CTkFont(size=22, weight="bold"),
-        ).pack(anchor="w")
-
-        status_row = ctk.CTkFrame(title_group, fg_color="transparent")
-        status_row.pack(anchor="w", pady=(2, 0))
-        self.version_var = tk.StringVar(value=f"yt-dlp: {get_current_version()}")
-        self.ffmpeg_status_var = tk.StringVar(value="FFmpeg: checking...")
-        ctk.CTkLabel(
-            status_row,
-            textvariable=self.version_var,
-            font=ctk.CTkFont(size=11),
-            text_color=MUTED_TEXT,
-        ).pack(side="left", padx=(0, 14))
-        ctk.CTkLabel(
-            status_row,
-            textvariable=self.ffmpeg_status_var,
-            font=ctk.CTkFont(size=11),
-            text_color=MUTED_TEXT,
-        ).pack(side="left")
-
-        header_actions = ctk.CTkFrame(header, fg_color="transparent")
-        header_actions.grid(row=0, column=1, sticky="e")
-        ctk.CTkButton(
-            header_actions,
-            text="Update yt-dlp",
-            width=110,
-            height=30,
-            command=self._update_ytdlp_clicked,
-            fg_color="#475569",
-            hover_color="#334155",
-        ).pack(side="left", padx=(0, 12))
-        self.theme_switch = ctk.CTkSwitch(
-            header_actions,
-            text="Dark Mode",
-            command=self._toggle_theme,
-            font=ctk.CTkFont(size=12),
-        )
-        self.theme_switch.pack(side="left")
-        self.theme_switch.select()
-
-    def _build_left_controls(self, parent):
-        self._left_panel = ctk.CTkFrame(parent, fg_color=PANEL_BG, corner_radius=8)
-        self._left_panel.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
-        self._left_panel.grid_propagate(False)
-        self._left_panel.configure(width=self._left_pane_width(self._logical_window_width()))
-        self._left_panel.grid_rowconfigure(0, weight=1)
-        self._left_panel.grid_rowconfigure(1, weight=0)
-        self._left_panel.grid_columnconfigure(0, weight=1)
-
-        self.settings_scroll = ctk.CTkScrollableFrame(
-            self._left_panel,
-            fg_color="transparent",
-            corner_radius=0,
-            **self._scrollbar_kwargs(),
-        )
-        self.settings_scroll.grid(row=0, column=0, sticky="nsew", padx=12, pady=(12, 8))
-        sc = self.settings_scroll
-
-        self._section_label(sc, "Source")
-        ctk.CTkLabel(
-            sc,
-            text="Video URL",
-            font=ctk.CTkFont(size=13),
-        ).pack(anchor="w")
-        self.url_var = tk.StringVar()
-        self.url_entry = ctk.CTkEntry(
-            sc,
-            textvariable=self.url_var,
-            placeholder_text="https://www.youtube.com/watch?v=...",
-            height=36,
-        )
-        self.url_entry.pack(fill="x", pady=(3, 6))
-
-        url_buttons = ctk.CTkFrame(sc, fg_color="transparent")
-        url_buttons.pack(fill="x", pady=(0, 8))
-        ctk.CTkButton(
-            url_buttons,
-            text="Paste",
-            width=82,
-            height=32,
-            command=self._paste_url,
-        ).pack(side="left", padx=(0, 8))
-        ctk.CTkButton(
-            url_buttons,
-            text="Fetch preview",
-            width=120,
-            height=32,
-            command=self._fetch_preview,
-        ).pack(side="left")
-
-        self.preview_frame = ctk.CTkFrame(sc, fg_color=PANEL_ALT_BG, corner_radius=8)
-        self.preview_frame.pack(fill="x", pady=(0, 8))
-        self.preview_inner = ctk.CTkFrame(self.preview_frame, fg_color="transparent")
-        self.preview_inner.pack(fill="x", padx=8, pady=8)
-        self.preview_thumb_label = ctk.CTkLabel(
-            self.preview_inner,
-            text="",
-            width=140,
-            height=79,
-        )
-        self.preview_thumb_label.pack(side="left", padx=(0, 10))
-        self.preview_title_var = tk.StringVar(value="")
-        self.preview_title_label = ctk.CTkLabel(
-            self.preview_inner,
-            textvariable=self.preview_title_var,
-            font=ctk.CTkFont(size=12),
-            wraplength=240,
-            anchor="w",
-            justify="left",
-        )
-        self.preview_title_label.pack(side="left", fill="x", expand=True)
-        self._preview_image = None
-        self._preview_temp_file = None
-
-        self._section_label(sc, "Download")
-        fmt_frame = ctk.CTkFrame(sc, fg_color="transparent")
-        fmt_frame.pack(fill="x", pady=(0, 8))
+    def _init_vars(self):
         self.format_var = tk.StringVar(value=FORMAT_AUDIO)
-        ctk.CTkRadioButton(
-            fmt_frame,
-            text="Audio",
-            variable=self.format_var,
-            value=FORMAT_AUDIO,
-            command=self._on_format_change,
-        ).pack(side="left", padx=(0, 16))
-        ctk.CTkRadioButton(
-            fmt_frame,
-            text="Video (MP4)",
-            variable=self.format_var,
-            value=FORMAT_MP4,
-            command=self._on_format_change,
-        ).pack(side="left")
-
-        self.options_container = ctk.CTkFrame(sc, fg_color="transparent")
-        self.options_container.pack(fill="x", pady=(0, 8))
-        self.audio_options = ctk.CTkFrame(self.options_container, fg_color="transparent")
-        ctk.CTkLabel(
-            self.audio_options,
-            text="Audio format",
-            font=ctk.CTkFont(size=13),
-        ).pack(anchor="w")
         self.audio_fmt_var = tk.StringVar(value=AUDIO_FORMATS[0][0])
-        ctk.CTkComboBox(
-            self.audio_options,
-            variable=self.audio_fmt_var,
-            values=[a[0] for a in AUDIO_FORMATS],
-            state="readonly",
-            height=32,
-        ).pack(fill="x", pady=(3, 0))
-
-        self.video_options = ctk.CTkFrame(self.options_container, fg_color="transparent")
-        ctk.CTkLabel(
-            self.video_options,
-            text="Video quality",
-            font=ctk.CTkFont(size=13),
-        ).pack(anchor="w")
         self.quality_var = tk.StringVar(value=MP4_QUALITIES[0][0])
-        ctk.CTkComboBox(
-            self.video_options,
-            variable=self.quality_var,
-            values=[q[0] for q in MP4_QUALITIES],
-            state="readonly",
-            height=32,
-        ).pack(fill="x", pady=(3, 0))
-        self._on_format_change()
-
-        self._section_label(sc, "Destination")
-        self.out_var = tk.StringVar(value=os.path.abspath("downloads"))
-        ctk.CTkLabel(sc, text="Output folder", font=ctk.CTkFont(size=13)).pack(anchor="w")
-        out_frame = ctk.CTkFrame(sc, fg_color="transparent")
-        out_frame.pack(fill="x", pady=(3, 8))
-        ctk.CTkEntry(
-            out_frame,
-            textvariable=self.out_var,
-            height=34,
-        ).pack(side="left", fill="x", expand=True, padx=(0, 8))
-        ctk.CTkButton(
-            out_frame,
-            text="Browse",
-            width=82,
-            height=34,
-            command=self._browse_output,
-        ).pack(side="left")
-
-        self.cookie_var = tk.StringVar(value="")
-        ctk.CTkLabel(sc, text="Cookies", font=ctk.CTkFont(size=13)).pack(anchor="w")
-        cookie_frame = ctk.CTkFrame(sc, fg_color="transparent")
-        cookie_frame.pack(fill="x", pady=(3, 8))
-        ctk.CTkEntry(
-            cookie_frame,
-            textvariable=self.cookie_var,
-            height=34,
-            placeholder_text="No cookie file",
-        ).pack(side="left", fill="x", expand=True, padx=(0, 8))
-        ctk.CTkButton(
-            cookie_frame,
-            text="Load",
-            width=82,
-            height=34,
-            command=self._browse_cookies,
-        ).pack(side="left")
-
-        self._section_label(sc, "Options")
-        sub_frame = ctk.CTkFrame(sc, fg_color="transparent")
-        sub_frame.pack(fill="x", pady=(0, 8))
-        sub_frame.grid_columnconfigure(1, weight=1)
-        self.subs_var = tk.BooleanVar(value=False)
-        ctk.CTkCheckBox(
-            sub_frame,
-            text="Download subtitles (SRT)",
-            variable=self.subs_var,
-            font=ctk.CTkFont(size=13),
-        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
-        ctk.CTkLabel(
-            sub_frame,
-            text="Language",
-            font=ctk.CTkFont(size=13),
-        ).grid(row=1, column=0, sticky="w", padx=(0, 8))
-        self.sub_lang_var = tk.StringVar(value="en")
-        ctk.CTkComboBox(
-            sub_frame,
-            variable=self.sub_lang_var,
-            values=["en", "es", "fr", "de", "it", "pt", "ja", "ko", "zh", "ru", "ar", "hi"],
-            state="readonly",
-            width=88,
-            height=30,
-        ).grid(row=1, column=1, sticky="w")
-        self.sponsorblock_var = tk.BooleanVar(value=False)
-        ctk.CTkCheckBox(
-            sub_frame,
-            text="Remove sponsors (SponsorBlock)",
-            variable=self.sponsorblock_var,
-            font=ctk.CTkFont(size=13),
-        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
-
-        parallel_frame = ctk.CTkFrame(sc, fg_color="transparent")
-        parallel_frame.pack(fill="x", pady=(0, 8))
-        parallel_frame.grid_columnconfigure(1, weight=1)
-        ctk.CTkLabel(
-            parallel_frame,
-            text="Parallel downloads",
-            font=ctk.CTkFont(size=13),
-        ).grid(row=0, column=0, sticky="w", padx=(0, 10))
         self.workers_var = tk.StringVar(value=str(DEFAULT_WORKERS))
-        ctk.CTkOptionMenu(
-            parallel_frame,
-            variable=self.workers_var,
-            values=[str(i) for i in range(1, MAX_WORKERS + 1)],
-            width=70,
-            height=30,
-        ).grid(row=0, column=1, sticky="w")
-        ctk.CTkLabel(
-            parallel_frame,
-            text=f"1 = sequential, up to {MAX_WORKERS}",
-            text_color=MUTED_TEXT,
-            font=ctk.CTkFont(size=11),
-        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(3, 0))
-
-        self._build_telegram_section(sc)
-        self._build_action_strip(self._left_panel)
-
-    def _build_telegram_section(self, parent):
-        self.telegram_var = tk.BooleanVar(value=False)
-        self.telegram_token_var = tk.StringVar(
-            value=os.environ.get("TELEGRAM_BOT_TOKEN", ""),
-        )
+        self.out_var = tk.StringVar(value=os.path.abspath("downloads"))
+        self.cookie_var = tk.StringVar()
+        self.subs_var = tk.BooleanVar()
+        self.sub_lang_var = tk.StringVar(value="en")
+        self.sponsorblock_var = tk.BooleanVar()
+        self.telegram_var = tk.BooleanVar()
+        self.telegram_token_var = tk.StringVar(value=os.environ.get("TELEGRAM_BOT_TOKEN", ""))
         self.telegram_channel_var = tk.StringVar(value="@wing_karaoke")
-        self.telegram_topic_var = tk.StringVar(value="")
+        self.telegram_topic_var = tk.StringVar()
         self.telegram_album_var = tk.StringVar(value="No")
         self.telegram_workers_var = tk.StringVar(value="5")
+        self.version_var = tk.StringVar(value="yt-dlp  " + get_current_version())
+        self.ffmpeg_status_var = tk.StringVar(value="Checking FFmpeg…")
 
-        if not upload_folder_to_telegram:
-            return
-
-        self._section_label(parent, "Telegram")
-        self.telegram_frame = ctk.CTkFrame(parent, fg_color="transparent")
-        self.telegram_frame.pack(fill="x", pady=(0, 8))
-        ctk.CTkCheckBox(
-            self.telegram_frame,
-            text="Upload to Telegram after download",
-            variable=self.telegram_var,
-            font=ctk.CTkFont(size=13),
-            command=self._on_telegram_toggle,
-        ).pack(anchor="w")
-
-        self.telegram_opts = ctk.CTkFrame(self.telegram_frame, fg_color="transparent")
-        self.telegram_opts.grid_columnconfigure(1, weight=1)
-
-        ctk.CTkLabel(
-            self.telegram_opts,
-            text="Bot token",
-            font=ctk.CTkFont(size=12),
-        ).grid(row=0, column=0, sticky="w", padx=(0, 8), pady=(8, 3))
-        ctk.CTkEntry(
-            self.telegram_opts,
-            textvariable=self.telegram_token_var,
-            height=30,
-            placeholder_text="Or set TELEGRAM_BOT_TOKEN",
-        ).grid(row=0, column=1, sticky="ew", pady=(8, 3))
-        ctk.CTkLabel(
-            self.telegram_opts,
-            text="Channel",
-            font=ctk.CTkFont(size=12),
-        ).grid(row=1, column=0, sticky="w", padx=(0, 8), pady=3)
-        ctk.CTkEntry(
-            self.telegram_opts,
-            textvariable=self.telegram_channel_var,
-            height=30,
-            placeholder_text="@channel",
-        ).grid(row=1, column=1, sticky="ew", pady=3)
-        ctk.CTkLabel(
-            self.telegram_opts,
-            text="Topic ID",
-            font=ctk.CTkFont(size=12),
-        ).grid(row=2, column=0, sticky="w", padx=(0, 8), pady=3)
-        ctk.CTkEntry(
-            self.telegram_opts,
-            textvariable=self.telegram_topic_var,
-            width=110,
-            height=30,
-            placeholder_text="Optional",
-        ).grid(row=2, column=1, sticky="w", pady=3)
-        ctk.CTkLabel(
-            self.telegram_opts,
-            text="Albums",
-            font=ctk.CTkFont(size=12),
-        ).grid(row=3, column=0, sticky="w", padx=(0, 8), pady=3)
-        ctk.CTkOptionMenu(
-            self.telegram_opts,
-            variable=self.telegram_album_var,
-            values=["No", "5 per message", "10 per message"],
-            width=150,
-            height=30,
-        ).grid(row=3, column=1, sticky="w", pady=3)
-        ctk.CTkLabel(
-            self.telegram_opts,
-            text="Workers",
-            font=ctk.CTkFont(size=12),
-        ).grid(row=4, column=0, sticky="w", padx=(0, 8), pady=3)
-        ctk.CTkOptionMenu(
-            self.telegram_opts,
-            variable=self.telegram_workers_var,
-            values=[str(i) for i in range(1, 17)],
-            width=70,
-            height=30,
-        ).grid(row=4, column=1, sticky="w", pady=3)
-        self._on_telegram_toggle()
-
-    def _build_action_strip(self, parent):
-        actions = ctk.CTkFrame(parent, fg_color=PANEL_ALT_BG, corner_radius=8)
-        actions.grid(row=1, column=0, sticky="ew", padx=12, pady=(0, 12))
-        actions.grid_columnconfigure(0, weight=1, uniform="actions")
-        actions.grid_columnconfigure(1, weight=1, uniform="actions")
-
-        self.download_btn = ctk.CTkButton(
-            actions,
-            text="Download",
-            height=36,
-            command=self._start_download,
-            fg_color="#2563eb",
-            hover_color="#1d4ed8",
-        )
-        self.download_btn.grid(row=0, column=0, sticky="ew", padx=(10, 5), pady=(10, 6))
-        ctk.CTkButton(
-            actions,
-            text="Add Queue",
-            height=36,
-            command=self._add_to_queue,
-            fg_color="#64748b",
-            hover_color="#475569",
-        ).grid(row=0, column=1, sticky="ew", padx=(5, 10), pady=(10, 6))
-        self.cancel_btn = ctk.CTkButton(
-            actions,
-            text="Cancel",
-            height=34,
-            command=self._cancel_download,
-            state="disabled",
-            fg_color="#dc2626",
-            hover_color="#b91c1c",
-        )
-        self.cancel_btn.grid(row=1, column=0, sticky="ew", padx=(10, 5), pady=(0, 6))
-        self.retry_btn = ctk.CTkButton(
-            actions,
-            text="Retry Failed",
-            height=34,
-            command=self._retry_failed,
-            state="disabled",
-            fg_color="#d97706",
-            hover_color="#b45309",
-        )
-        self.retry_btn.grid(row=1, column=1, sticky="ew", padx=(5, 10), pady=(0, 6))
-        self.open_folder_btn = ctk.CTkButton(
-            actions,
-            text="Open Folder",
-            height=34,
-            command=self._open_folder,
-            state="disabled",
-            fg_color="#059669",
-            hover_color="#047857",
-        )
-        self.open_folder_btn.grid(row=2, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 8))
-
-        stats_frame = ctk.CTkFrame(actions, fg_color="transparent")
-        stats_frame.grid(row=3, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 4))
-        stats_frame.grid_columnconfigure(0, weight=1)
-        self.stats_var = tk.StringVar(value="")
-        ctk.CTkLabel(
-            stats_frame,
-            textvariable=self.stats_var,
-            font=ctk.CTkFont(size=12, weight="bold"),
-            anchor="w",
-        ).grid(row=0, column=0, sticky="w")
-        self.speed_var = tk.StringVar(value="")
-        ctk.CTkLabel(
-            stats_frame,
-            textvariable=self.speed_var,
-            font=ctk.CTkFont(size=12),
-            text_color=("#1d4ed8", "#60a5fa"),
-            anchor="e",
-        ).grid(row=0, column=1, sticky="e")
-
-        self.overall_progress = ctk.CTkProgressBar(actions, height=8)
-        self.overall_progress.grid(row=4, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 10))
-        self.overall_progress.set(0)
-
-    def _build_workspace(self, parent):
-        workspace = ctk.CTkFrame(parent, fg_color=PANEL_BG, corner_radius=8)
-        workspace.grid(row=0, column=1, sticky="nsew")
-        workspace.grid_columnconfigure(0, weight=1)
-        workspace.grid_rowconfigure(0, weight=1)
-
-        self.tabview = ctk.CTkTabview(workspace, fg_color=PANEL_BG, corner_radius=8)
-        self.tabview.grid(row=0, column=0, sticky="nsew", padx=8, pady=8)
-        for name in ("Progress", "Log", "Summary", "Queue", "History"):
-            self.tabview.add(name)
-
-        tab_prog = self.tabview.tab("Progress")
-        tab_prog.grid_columnconfigure(0, weight=1)
-        tab_prog.grid_rowconfigure(0, weight=1)
-        self.downloads_scroll = ctk.CTkScrollableFrame(
-            tab_prog,
-            fg_color="transparent",
-            corner_radius=0,
-            **self._scrollbar_kwargs(),
-        )
-        self.downloads_scroll.grid(row=0, column=0, sticky="nsew", padx=4, pady=4)
-        self._rows_container = ctk.CTkFrame(self.downloads_scroll, fg_color="transparent")
-        self._rows_container.pack(fill="x", expand=True)
-        ctk.CTkLabel(
-            tab_prog,
-            text="Per-item progress above - technical output on the Log tab.",
-            font=ctk.CTkFont(size=11),
-            text_color=("gray40", "#8899A8"),
-        ).grid(row=1, column=0, sticky="w", padx=6, pady=(0, 4))
-
-        self.log_text = ctk.CTkTextbox(
-            self.tabview.tab("Log"),
-            state="disabled",
-            font=ctk.CTkFont(family="Consolas", size=12),
-        )
-        self.log_text.pack(fill="both", expand=True, padx=4, pady=4)
-
-        tab_sum = self.tabview.tab("Summary")
-        tab_sum.grid_columnconfigure(0, weight=1)
-        tab_sum.grid_rowconfigure(0, weight=1)
-        tab_sum.grid_rowconfigure(1, weight=2)
-        self.summary_rows_scroll = ctk.CTkScrollableFrame(
-            tab_sum,
-            fg_color="transparent",
-            corner_radius=0,
-            **self._scrollbar_kwargs(),
-        )
-        self.summary_rows_scroll.grid(row=0, column=0, sticky="nsew", padx=4, pady=(4, 2))
-        self._summary_rows_inner = ctk.CTkFrame(self.summary_rows_scroll, fg_color="transparent")
-        self._summary_rows_inner.pack(fill="x", expand=True)
-        self.summary_text = ctk.CTkTextbox(
-            tab_sum,
-            state="disabled",
-            font=ctk.CTkFont(family="Consolas", size=12),
-        )
-        self.summary_text.grid(row=1, column=0, sticky="nsew", padx=4, pady=(2, 4))
-
-        tab_queue = self.tabview.tab("Queue")
-        queue_frame = ctk.CTkFrame(tab_queue, fg_color="transparent")
-        queue_frame.pack(fill="both", expand=True)
-        queue_frame.grid_columnconfigure(0, weight=1)
-        queue_frame.grid_rowconfigure(1, weight=1)
-        ctk.CTkLabel(
-            queue_frame,
-            text="Queued URLs (downloaded one after another):",
-            font=ctk.CTkFont(size=13),
-        ).grid(row=0, column=0, sticky="w")
-        self.queue_text = ctk.CTkTextbox(
-            queue_frame,
-            state="disabled",
-            font=ctk.CTkFont(family="Consolas", size=11),
-        )
-        self.queue_text.grid(row=1, column=0, sticky="nsew", pady=(4, 8))
-        qbtn_frame = ctk.CTkFrame(queue_frame, fg_color="transparent")
-        qbtn_frame.grid(row=2, column=0, sticky="ew")
-        ctk.CTkButton(
-            qbtn_frame,
-            text="Start Queue",
-            width=100,
-            command=self._start_queue,
-        ).pack(side="left", padx=(0, 8))
-        ctk.CTkButton(
-            qbtn_frame,
-            text="Clear Queue",
-            width=100,
-            fg_color="#b91c1c",
-            hover_color="#991b1b",
-            command=self._clear_queue,
-        ).pack(side="left")
-
-        tab_hist = self.tabview.tab("History")
-        hist_frame = ctk.CTkFrame(tab_hist, fg_color="transparent")
-        hist_frame.pack(fill="both", expand=True)
-        hist_frame.grid_columnconfigure(0, weight=1)
-        hist_frame.grid_rowconfigure(0, weight=1)
-        self.history_text = ctk.CTkTextbox(
-            hist_frame,
-            state="disabled",
-            font=ctk.CTkFont(family="Consolas", size=11),
-        )
-        self.history_text.grid(row=0, column=0, sticky="nsew")
-        hist_btn_frame = ctk.CTkFrame(hist_frame, fg_color="transparent")
-        hist_btn_frame.grid(row=1, column=0, sticky="ew", pady=(4, 0))
-        ctk.CTkButton(
-            hist_btn_frame,
-            text="Refresh",
-            width=80,
-            command=self._refresh_history,
-        ).pack(side="left", padx=(0, 8))
-        ctk.CTkButton(
-            hist_btn_frame,
-            text="Clear history",
-            width=100,
-            fg_color="#b91c1c",
-            hover_color="#991b1b",
-            command=self._clear_history,
-        ).pack(side="left")
-
-    def _build_workbench(self):
+    def _build_ui(self):
         self.grid_columnconfigure(0, weight=1)
-        self.grid_rowconfigure(0, weight=1)
-        self.bind("<Configure>", self._on_self_configure)
+        self.grid_rowconfigure(1, weight=1)
+        header = _frame(self, PAPER)
+        header.grid(row=0, column=0, sticky="ew")
+        line = _frame(header, LINE)
+        line.pack(side="bottom", fill="x")
+        nav = self.nav = _frame(header)
+        nav.pack(fill="x", padx=32, pady=14)
+        _label(nav, "", image=icon("brand", 39)).pack(side="left", padx=(0, 11))
+        _label(nav, "YouTube Downloader", 21, INK, True).pack(side="left")
+        _button(nav, "Settings", self._open_settings, "settings", width=105).pack(side="right")
+        self.theme_btn = _button(nav, "", self._toggle_theme, "moon", width=38)
+        self.theme_btn.pack(side="right", padx=6)
+        ctk.CTkFrame(nav, width=1, height=23, fg_color=LINE, bg_color=LINE).pack(side="right", padx=10)
+        _button(nav, "Open folder", self._open_folder, "folder", width=120).pack(side="right")
 
-        self._content = ctk.CTkFrame(self, fg_color="transparent")
-        self._content.grid(row=0, column=0, sticky="nsew", padx=16, pady=0)
-        self._content.grid_columnconfigure(0, weight=1)
-        self._content.grid_rowconfigure(1, weight=1)
+        self.body = _frame(self)
+        self.body.grid(row=1, column=0, sticky="nsew", padx=32, pady=(24, 26))
+        self.body.grid_columnconfigure(0, weight=1)
+        self.body.grid_rowconfigure(1, weight=1)
+        self._build_composer()
+        self._build_workspace()
+        self._layout = None
+        self.bind("<Configure>", self._resize)
 
-        self._build_header(self._content)
-
-        body = ctk.CTkFrame(self._content, fg_color="transparent")
-        body.grid(row=1, column=0, sticky="nsew", pady=(0, 16))
-        body.grid_columnconfigure(0, weight=0)
-        body.grid_columnconfigure(1, weight=1)
-        body.grid_rowconfigure(0, weight=1)
-        self._build_left_controls(body)
-        self._build_workspace(body)
-        self.after_idle(self._configure_dynamic_wraps)
-
-    def _set_ffmpeg_status(self, status: dict):
-        if not getattr(self, "ffmpeg_status_var", None):
+    def _resize(self, event):
+        scale = ctk.ScalingTracker.get_widget_scaling(self)
+        width = event.width / scale
+        compact = event.height / scale < 640
+        inset = max(18 if width < 980 else 32, round((width - 1160) / 2))
+        if self._layout == (inset, compact):
             return
-        if status.get("ready"):
-            version = status.get("version") or "ready"
-            version = version.replace("ffmpeg version ", "FFmpeg ")
-            if len(version) > 52:
-                version = version[:49] + "..."
-            self.ffmpeg_status_var.set(version)
+        self._layout = inset, compact
+        self.nav.pack_configure(padx=inset, pady=7 if compact else 14)
+        self.body.grid_configure(padx=inset, pady=12 if compact else (24, 26))
+        self.composer.grid_configure(pady=(0, 12 if compact else 20))
+        self.form.pack_configure(pady=12 if compact else 21)
+        self.output.pack_configure(pady=4 if compact else 9)
+        self.mode_row.pack_configure(pady=(10 if compact else 17, 0))
+
+    def _build_composer(self):
+        card = self.composer = _card(self.body)
+        card.grid(row=0, column=0, sticky="ew", pady=(0, 20))
+        form = self.form = _frame(card)
+        form.pack(fill="x", padx=22, pady=21)
+        top = _frame(form)
+        top.pack(fill="x")
+        self.download_btn = _button(top, "Download", self._start_download, "download",
+                                    width=146, height=48, style="primary")
+        self.download_btn.pack(side="right", padx=(12, 0))
+        _button(top, "Add to queue", self._add_to_queue, "plus", width=144, height=48,
+                style="outline").pack(side="right", padx=(12, 0))
+
+        field = ctk.CTkFrame(top, height=48, fg_color=PAPER, corner_radius=10,
+                             border_color=EDGE, border_width=1)
+        field.pack(side="left", fill="x", expand=True)
+        field.pack_propagate(False)
+        _label(field, "", image=icon("link", 21, MUTED)).pack(side="left", padx=(14, 6))
+        paste = _button(field, "Paste", self._paste_url, "paste", width=85, height=32)
+        paste.configure(fg_color=SOFT, hover_color=LINE, corner_radius=6)
+        paste.pack(side="right", padx=8)
+        self.url_entry = ctk.CTkEntry(
+            field, border_width=0, height=38, font=_font(15), fg_color=PAPER, text_color=INK,
+            placeholder_text="Paste a video, playlist or channel link", placeholder_text_color=MUTED,
+        )
+        self.url_entry.pack(fill="x", expand=True, padx=(0, 4))
+        self.url_entry.bind("<FocusIn>", lambda e: field.configure(border_color=RED))
+        self.url_entry.bind("<FocusOut>", lambda e: field.configure(border_color=EDGE))
+        self.url_entry.bind("<Return>", lambda e: self._start_download())
+        self.url_entry.bind("<Shift-Return>", lambda e: self._add_to_queue())
+        self.url_entry.bind("<KeyRelease>", self._preview_changed)
+
+        row = self.mode_row = _frame(form)
+        row.pack(fill="x", pady=(17, 0))
+        segment = ctk.CTkFrame(row, fg_color=SOFT, corner_radius=9)
+        segment.pack(side="left")
+        self.modes = {}
+        for value, text, glyph in [(FORMAT_AUDIO, "Audio", "audio"), (FORMAT_MP4, "Video", "video")]:
+            btn = _button(segment, text, lambda v=value: self._on_format_change(v), glyph,
+                          width=92, height=32)
+            btn.pack(side="left", padx=3, pady=3)
+            self.modes[value] = btn
+        self.picker = _frame(row)
+        self.picker.pack(side="left", padx=(12, 0))
+        self.audio_options = _choice(self.picker, self.audio_fmt_var, [a[0] for a in AUDIO_FORMATS], 175)
+        self.video_options = _choice(self.picker, self.quality_var, [q[0] for q in MP4_QUALITIES], 175)
+        self._on_format_change(FORMAT_AUDIO)
+        ctk.CTkFrame(row, width=1, height=24, fg_color=LINE, bg_color=LINE).pack(side="left", padx=18)
+        _label(row, "Parallel downloads", 13, DETAIL, image=icon("parallel", 17), compound="left",
+               padx=5).pack(side="left")
+        _choice(row, self.workers_var, [str(i) for i in range(1, MAX_WORKERS+1)], 66).pack(
+            side="left", padx=(8, 0))
+        self.preview_btn = _button(row, "Preview", self._fetch_preview, "preview", width=98)
+        self.preview_btn.pack(side="right")
+        self.preview = ctk.CTkFrame(form, fg_color=SOFT, corner_radius=9)
+        _button(self.preview, "", self._hide_preview, "close", width=34).pack(side="right", padx=10)
+        self.thumb = _label(self.preview, "")
+        self.preview_title = _label(self.preview, "", 14, INK, True, anchor="w")
+        self.preview_title.pack(side="left", fill="x", expand=True, padx=12, pady=10)
+
+        _frame(card, LINE).pack(fill="x", padx=1)
+        output = self.output = _frame(card)
+        output.pack(fill="x", padx=22, pady=9)
+        _label(output, "", image=icon("folder", 18, MUTED)).pack(side="left", padx=(0, 9))
+        _label(output, "Save to", 13, MUTED).pack(side="left", padx=(0, 8))
+        _button(output, "Change", self._browse_output, width=75, height=30,
+                color=RED).pack(side="right")
+        self.path = _label(output, "", 13, DETAIL, anchor="w", width=1)
+        self.path.pack(side="left", fill="x", expand=True, padx=(0, 12))
+        self._show_path()
+
+    def _build_workspace(self):
+        panel = _card(self.body)
+        panel.grid(row=1, column=0, sticky="nsew")
+        panel.grid_columnconfigure(0, weight=1)
+        panel.grid_rowconfigure(2, weight=1)
+        tabs = _frame(panel)
+        tabs.grid(row=0, column=0, sticky="ew", padx=20, pady=(7, 0))
+        self.tabs = {}
+        for name, glyph in [("Downloads", "download"), ("Queue", "queue"),
+                            ("History", "history"), ("Activity", "activity")]:
+            cell = _frame(tabs)
+            cell.pack(side="left", padx=(0, 15))
+            btn = _button(cell, name, lambda n=name: self._select_tab(n), glyph, height=42)
+            btn.pack(padx=2, pady=(0, 5))
+            bar = ctk.CTkFrame(cell, height=3, width=1, corner_radius=1)
+            bar.pack(fill="x")
+            self.tabs[name] = btn, bar, glyph
+        self.speed = _label(tabs, "0 MB/s", 13, MUTED, image=icon("gauge", 19, MUTED),
+                            compound="left", padx=6)
+        self.speed.pack(side="right", pady=(0, 6))
+        _frame(panel, LINE).grid(row=1, column=0, sticky="ew", padx=1)
+        self.page = _frame(panel)
+        self.page.grid(row=2, column=0, sticky="nsew", padx=2, pady=(0, 12))
+        self.page.grid_columnconfigure(0, weight=1)
+        self.page.grid_rowconfigure(1, weight=1)
+
+        self.toolbar = _frame(self.page)
+        self.toolbar.grid(row=0, column=0, sticky="ew", padx=20, pady=(14, 4))
+        self.cancel_btn = _button(self.toolbar, "Cancel", self._cancel_download, "close",
+                                  width=100, style="outline", color=RED)
+        self.retry_btn = _button(self.toolbar, "Retry failed", self._retry_failed, width=116,
+                                 style="outline", color=RED)
+        self.queue_btn = _button(self.toolbar, "Start queue", self._start_queue, "download",
+                                 width=136, style="primary")
+        self.clear_btn = _button(self.toolbar, "Clear", self._clear_tab, width=74)
+        self.summary = _frame(self.toolbar)
+        self.stats = _label(self.summary, "", 13, DETAIL, True, anchor="w", width=1)
+        self.stats.pack(fill="x")
+        self.overall_progress = ctk.CTkProgressBar(self.summary, height=5, fg_color=LINE,
+                                                   progress_color=ACCENT)
+        self.overall_progress.set(0)
+        self.overall_progress.pack(fill="x", pady=(7, 2))
+
+        self.list_view = TransferList(self.page)
+        self.empty = _frame(self.page)
+        self.art = _label(self.empty, "", image=tray_image())
+        self.art.pack(pady=(0, 10))
+        self.empty_title = _label(self.empty, "", 19, INK, True)
+        self.empty_title.pack()
+        self.empty_hint = _label(self.empty, "", 14, MUTED)
+        self.empty_hint.pack(pady=(6, 0))
+        self.page.bind("<Configure>", self._size_empty)
+        self.log_text = ctk.CTkTextbox(self.page, state="disabled", fg_color=PAPER, text_color=DETAIL,
+                                       font=ctk.CTkFont(family="Consolas", size=13), wrap="word")
+
+    def _select_tab(self, name):
+        self._tab = name
+        if name == "History":
+            try:
+                self._recent = history.get_all(self._writable_root)
+            except Exception as exc:
+                self._log(f"History unavailable: {exc}")
+        for tab, (button, bar, glyph) in self.tabs.items():
+            color = RED if name == tab else MUTED
+            button.configure(text_color=color, image=icon(glyph, 17, color))
+            bar.configure(fg_color=ACCENT if name == tab else PAPER)
+        self._refresh_page()
+
+    def _refresh_page(self):
+        name = self._tab
+        result = self._playlist_result
+        count = len(self._download_queue)
+        self.tabs["Queue"][0].configure(text=f"Queue  ({count})" if count else "Queue")
+        for widget in (self.empty, self.list_view, self.log_text, self.toolbar):
+            widget.grid_remove()
+        for widget in self.toolbar.winfo_children():
+            widget.pack_forget()
+        if name == "Activity":
+            self.toolbar.grid()
+            self.clear_btn.configure(text="Clear log")
+            self.clear_btn.pack(side="right")
+            self.log_text.grid(row=1, column=0, sticky="nsew", padx=16, pady=6)
+            return
+        if name == "Queue":
+            if count:
+                self.toolbar.grid()
+                self.queue_btn.pack(side="right")
+                self.clear_btn.configure(text="Clear queue")
+                self.clear_btn.pack(side="right", padx=10)
+                self.list_view.show(self._download_queue, lambda link: (
+                    link, "Waiting to start", "Remove", RED, None), self._remove_queued)
+            else:
+                return self._empty("Your queue is empty", "Use Add to queue to collect links for a batch.")
+        elif name == "History":
+            if self._recent:
+                self.toolbar.grid()
+                self.clear_btn.configure(text="Clear history")
+                self.clear_btn.pack(side="right")
+                self.list_view.show(self._recent, lambda row: (
+                    row[1], f"{row[6][:10]}   ·   {row[4]}   ·   {row[2]}", "Use link", RED, None),
+                    self._reuse_link)
+            else:
+                return self._empty("No downloads in history", "Finished downloads will appear here.")
         else:
-            self.ffmpeg_status_var.set("FFmpeg: missing")
+            if self._running or result:
+                self.toolbar.grid()
+                if self._running:
+                    self.cancel_btn.pack(side="right")
+                elif result.failed_count:
+                    self.retry_btn.configure(text="Retry unfinished" if self._cancelled else "Retry failed")
+                    self.retry_btn.pack(side="right")
+                self.summary.pack(side="left", expand=True, fill="x", padx=(0, 16))
+            if not result or not result.tracks:
+                if self._running:
+                    return self._empty("Reading links…", "Looking for videos and audio tracks.")
+                return self._empty("No downloads yet", "Paste a link above or drop a playlist or channel here.")
+            self.list_view.show(result.tracks, self._describe_track)
+        self.list_view.grid(row=1, column=0, sticky="nsew", pady=(2, 0))
+
+    def _size_empty(self, event):
+        available = event.height / ctk.ScalingTracker.get_widget_scaling(self)
+        if available < 215 or self._running:
+            self.art.pack_forget()
+        elif not self.art.winfo_manager():
+            self.art.pack(before=self.empty_title, pady=(0, 10))
+
+    def _empty(self, title, hint):
+        self.empty_title.configure(text=title)
+        self.empty_hint.configure(text=hint)
+        self.empty.grid(row=1, column=0, pady=6)
+
+    def _describe_track(self, track):
+        label = self._format_label
+        if track.status == "done":
+            return track.title, label, "Completed", GREEN, None
+        if track.status == "failed":
+            if track.error == "Cancelled":
+                return track.title, label, "Cancelled", MUTED, None
+            return track.title, track.error, "Failed", RED, None
+        if track.index not in self._active:
+            return track.title, label, "Queued", MUTED, None
+        phase, pct, speed, down, total, stamp = self._active[track.index]
+        if phase:
+            return track.title, label, phase, RED, None
+        amount = _size(down) + (" / " + _size(total) if total else "")
+        status = _size(speed) + "/s" if speed and time.monotonic() - stamp < 3 else "Downloading"
+        if total:
+            status += f"    {pct:.0%}"
+        return track.title, f"{label}   ·   {amount}", status, RED, pct if total else None
+
+    def _clear_tab(self):
+        if self._tab == "History":
+            if messagebox.askyesno("Clear history", "Remove all entries from download history?"):
+                history.clear(self._writable_root)
+                self._select_tab("History")
+        elif self._tab == "Queue":
+            self._download_queue.clear()
+            self._refresh_page()
+        else:
+            self.log_text.configure(state="normal")
+            self.log_text.delete("1.0", "end")
+            self.log_text.configure(state="disabled")
+
+    def _log(self, msg):
+        self.log_text.configure(state="normal")
+        self.log_text.insert("end", msg + "\n")
+        if int(self.log_text.index("end-1c").split(".")[0]) > 2000:
+            self.log_text.delete("1.0", "201.0")
+        self.log_text.see("end")
+        self.log_text.configure(state="disabled")
+
+    def _toggle_theme(self):
+        dark = ctk.get_appearance_mode() != "Dark"
+        ctk.set_appearance_mode("dark" if dark else "light")
+        self.theme_btn.configure(image=icon("sun" if dark else "moon"))
+        self.list_view.paint()
+
+    def _on_format_change(self, mode):
+        self.format_var.set(mode)
+        for value, btn in self.modes.items():
+            selected = value == mode
+            color = RED if selected else DETAIL
+            btn.configure(fg_color=PAPER if selected else "transparent",
+                          hover_color=PAPER if selected else LINE, text_color=color,
+                          image=icon("audio" if value == FORMAT_AUDIO else "video", 17, color))
+        self.audio_options.pack_forget()
+        self.video_options.pack_forget()
+        (self.audio_options if mode == FORMAT_AUDIO else self.video_options).pack()
+
+    def _focus_url(self, event=None):
+        self.url_entry.focus_set()
+        self.url_entry.select_range(0, "end")
+        return "break"
+
+    def _set_url(self, text):
+        self._hide_preview()
+        self.url_entry.delete(0, "end")
+        if text:
+            self.url_entry.insert(0, text)
+        else:
+            self.focus_set()
+
+    def _paste_url(self):
+        try:
+            self._set_url(" ".join(self.clipboard_get().split()))
+        except tk.TclError:
+            messagebox.showinfo("Paste", "Copy a video or playlist link first.")
+
+    def _on_drop(self, event):
+        links = [part for part in event.data.replace("{", " ").replace("}", " ").split()
+                 if is_supported_url(part)]
+        if links:
+            self._set_url(" ".join(links))
+            return "copy"
+        return "refuse_drop"
+
+    def _links(self):
+        urls = list(dict.fromkeys(self.url_entry.get().split()))
+        if not urls or not all(is_supported_url(link) for link in urls):
+            messagebox.showwarning("Check link", "Enter a valid http or https link for each item.")
+            self._focus_url()
+            return []
+        return urls
+
+    def _hide_preview(self):
+        self._preview_job += 1
+        self.preview.pack_forget()
+        self.preview_btn.configure(state="normal")
+
+    def _preview_changed(self, event):
+        if self.preview.winfo_manager() and self.url_entry.get() != self._preview_source:
+            self._hide_preview()
+
+    def _fetch_preview(self):
+        links = self._links()
+        if not links:
+            return
+        self._hide_preview()
+        self._preview_source = self.url_entry.get()
+        job = self._preview_job
+        cookie = self.cookie_var.get().strip() or None
+        self.preview_btn.configure(state="disabled")
+        self.thumb.pack_forget()
+        self.preview_title.configure(text="Loading preview…")
+        self.preview.pack(fill="x", pady=(12, 0))
+
+        def fetch():
+            try:
+                data = get_video_preview(links[0], cookie) or {}
+                title = data.get("title") or "Preview unavailable"
+            except Exception as exc:
+                self._callbacks.put((self._log, (f"Preview failed: {exc}",)))
+                title, data = "Preview unavailable", {}
+            photo = None
+            url = data.get("thumbnail")
+            if url and is_supported_url(url):
+                try:
+                    with urllib.request.urlopen(url, timeout=8) as response:
+                        raw = response.read(5 * 1024 * 1024)
+                    with Image.open(io.BytesIO(raw)) as image:
+                        photo = ImageOps.fit(image.convert("RGB"), (208, 116))
+                except (OSError, ValueError, Image.DecompressionBombError):
+                    pass
+            self._callbacks.put((self._show_preview, (job, title, photo)))
+
+        threading.Thread(target=fetch, daemon=True).start()
+
+    def _show_preview(self, job, title, photo):
+        if job != self._preview_job:
+            return
+        self.preview_btn.configure(state="normal")
+        self.preview_title.configure(text=title)
+        if photo:
+            self.thumb.configure(image=ctk.CTkImage(photo, photo, size=(104, 58)))
+            self.thumb.pack(side="left", before=self.preview_title, padx=(8, 0), pady=8)
+
+    def _show_path(self):
+        path = self.out_var.get()
+        self.path.configure(text=path if len(path) < 80 else "…" + path[-76:])
+
+    def _browse_output(self):
+        path = filedialog.askdirectory(title="Save downloads to", initialdir=self.out_var.get())
+        if path:
+            self.out_var.set(os.path.normpath(path))
+            self._show_path()
+
+    def _open_folder(self):
+        folder = self._job_options["output_dir"] if self._running else self.out_var.get()
+        try:
+            os.makedirs(folder, exist_ok=True)
+            if sys.platform == "win32":
+                os.startfile(folder)
+            else:
+                subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", folder])
+        except OSError as exc:
+            messagebox.showerror("Cannot open folder", str(exc))
+
+    def _add_to_queue(self):
+        links = self._links()
+        if links:
+            self._download_queue = list(dict.fromkeys(self._download_queue + links))
+            self._set_url("")
+            self._select_tab("Queue")
+
+    def _remove_queued(self, index):
+        self._download_queue.pop(index)
+        self._refresh_page()
+
+    def _reuse_link(self, index):
+        self._set_url(self._recent[index][2])
+        self._focus_url()
+
+    def _start_queue(self):
+        if self._download_queue and self._begin(self._download_queue.copy()):
+            self._download_queue.clear()
+            self._refresh_page()
+
+    def _start_download(self):
+        if not self._running and not self._telegram_uploading:
+            links = self._links()
+            if links:
+                self._begin(links)
+
+    def _retry_failed(self):
+        if self._playlist_result and self._playlist_result.failed_count:
+            self._begin(None)
+
+    def _cancel_download(self):
+        if self._cancel_event:
+            self._cancel_event.set()
+            self.cancel_btn.configure(state="disabled", text="Cancelling…")
+            self._log("Cancelling unfinished downloads…")
+
+    def _begin(self, links):
+        if self._running or self._telegram_uploading:
+            return False
+        cookie = self.cookie_var.get().strip()
+        if cookie and not os.path.isfile(cookie):
+            messagebox.showwarning("Cookie file missing", "Choose a valid cookies.txt file in Settings.")
+            return False
+        try:
+            os.makedirs(self.out_var.get(), exist_ok=True)
+        except OSError as exc:
+            messagebox.showerror("Cannot create folder", str(exc))
+            return False
+        self._job_options = dict(
+            output_dir=self.out_var.get(), format_type=self.format_var.get(),
+            quality_name=self.quality_var.get(), max_workers=int(self.workers_var.get()),
+            audio_format_name=self.audio_fmt_var.get(), write_subs=self.subs_var.get(),
+            sub_langs=[self.sub_lang_var.get()] if self.subs_var.get() else None,
+            remove_sponsors=self.sponsorblock_var.get(), cookiefile=cookie or None,
+        )
+        self._format_label = (self.audio_fmt_var.get() if self.format_var.get() == FORMAT_AUDIO
+                              else "MP4 · " + self.quality_var.get())
+        self._hide_preview()
+        self._active.clear()
+        self._done = self._failed = 0
+        self._cancelled = False
+        self._last_paint = 0
+        self._history_batch = []
+        self.cancel_btn.configure(state="normal", text="Cancel")
+        self._set_running(True)
+        self.stats.configure(text="Preparing downloads…")
+        self.overall_progress.configure(mode="indeterminate", progress_color=ACCENT)
+        self.overall_progress.start()
+        if links is None:
+            self._done = self._playlist_result.done_count
+            self._msg_queue, self._cancel_event = retry_failed(self._playlist_result, **self._job_options)
+        else:
+            self._playlist_result = None
+            self._msg_queue, self._cancel_event = start_download(links, **self._job_options)
+        self._select_tab("Downloads")
+        self.after(40, self._poll_queue)
+        return True
+
+    def _set_running(self, running):
+        self._running = running
+        state = "disabled" if running or self._telegram_uploading else "normal"
+        for button in (self.download_btn, self.queue_btn):
+            button.configure(state=state, fg_color=SOFT if state == "disabled" else ACCENT,
+                             image=icon("download", 18, MUTED if state == "disabled" else WHITE))
+        self.retry_btn.configure(state=state)
+
+    def _poll_queue(self):
+        log = []
+        finished = False
+        # Bound work per frame so clicks and scrolling always get a turn.
+        changed = False
+        for _ in range(200):
+            try:
+                kind, item = self._msg_queue.get_nowait()
+            except Empty:
+                break
+            changed = True
+            if kind == MSG_LOG:
+                log.append(item)
+            elif kind == MSG_PLAYLIST_INFO:
+                self._playlist_result = item
+                self.overall_progress.stop()
+                self.overall_progress.configure(mode="determinate")
+                if self._tab == "Downloads":
+                    self._refresh_page()
+            elif kind == MSG_TRACK_START:
+                self._active[item.index] = ("Starting", 0, 0, 0, 0, 0)
+            elif kind == MSG_TRACK_PERCENT:
+                index, pct, speed, down, total = item
+                self._active[index] = ("", pct, speed, down, total, time.monotonic())
+            elif kind == MSG_TRACK_PHASE:
+                index, phase = item
+                self._active[index] = (phase, 1, 0, 0, 0, 0)
+            elif kind in (MSG_TRACK_DONE, MSG_TRACK_FAILED):
+                self._active.pop(item.index, None)
+                if kind == MSG_TRACK_DONE:
+                    self._done += 1
+                    log.append(f"Saved  ·  {item.title}")
+                    self._history_batch.append((item.title, item.url, self._job_options["format_type"],
+                                                self._format_label, self._job_options["output_dir"]))
+                else:
+                    self._failed += 1
+                    log.append(f"Failed  ·  {item.title}  ·  {item.error}")
+            elif kind == MSG_FINISHED:
+                self._playlist_result = item
+                finished = True
+                break
+        if log:
+            self._log("\n".join(log))
+        if self._history_batch:
+            try:
+                history.add_many(self._writable_root, self._history_batch)
+            except Exception as exc:
+                self._log(f"Could not save history: {exc}")
+            self._history_batch.clear()
+        if finished:
+            self._on_download_finished()
+        else:
+            if changed or time.monotonic() - self._last_paint > 1:
+                self._update_stats()
+            self.after(100, self._poll_queue)
+
+    def _update_stats(self):
+        result = self._playlist_result
+        if not result:
+            return
+        now = time.monotonic()
+        self._last_paint = now
+        speed = sum(row[2] for row in self._active.values() if now - row[5] < 3)
+        self.speed.configure(text=_size(speed) + "/s", text_color=GREEN if speed else MUTED)
+        parts = [f"{self._done} of {result.total} completed"]
+        if result.scanning:
+            parts.append("Reading more links…")
+        if self._active:
+            parts.append(f"{len(self._active)} active")
+        if self._failed:
+            parts.append(f"{self._failed} unfinished" if self._cancelled else f"{self._failed} failed")
+        self.stats.configure(text="   ·   ".join(parts))
+        completed = self._done + sum(row[1] for row in self._active.values())
+        self.overall_progress.set(completed / max(1, result.total))
+        if self._tab == "Downloads":
+            self.list_view.paint()
+
+    def _on_download_finished(self):
+        self._cancelled = self._cancel_event.is_set()
+        self._cancel_event = None
+        self._active.clear()
+        self.overall_progress.stop()
+        self.overall_progress.configure(mode="determinate")
+        self._done = self._playlist_result.done_count
+        self._failed = self._playlist_result.failed_count
+        self._set_running(False)
+        self._update_stats()
+        self._log(self.stats.cget("text"))
+        if self._tab in ("Downloads", "History"):
+            self._select_tab(self._tab)
+        if self._done and not self._cancelled and self.telegram_var.get() and upload_folder_to_telegram:
+            self._upload()
+
+    def _dispatch(self):
+        # Tk reads worker results on the main thread only.
+        for _ in range(50):
+            try:
+                callback, args = self._callbacks.get_nowait()
+            except Empty:
+                break
+            callback(*args)
+        self.after(100, self._dispatch)
+
+    def _open_settings(self):
+        if self._settings and self._settings.winfo_exists():
+            self._settings.lift()
+            return
+        win = self._settings = ctk.CTkToplevel(self)
+        win.title("Settings")
+        win.configure(fg_color=PAPER)
+        win.geometry("490x530")
+        win.minsize(450, 380)
+        win.transient(self.winfo_toplevel())
+        win.grab_set()
+        footer = _frame(win)
+        footer.pack(side="bottom", fill="x", padx=22, pady=16)
+        _button(footer, "Done", win.destroy, style="primary", width=100).pack(side="right")
+        _frame(win, LINE).pack(side="bottom", fill="x")
+        body = ctk.CTkScrollableFrame(win, fg_color=PAPER, corner_radius=0,
+                                      scrollbar_button_color=EDGE, scrollbar_button_hover_color=MUTED)
+        body.pack(fill="both", expand=True, padx=(22, 8), pady=(10, 0))
+
+        def heading(text):
+            _label(body, text, 16, INK, True).pack(anchor="w", pady=(12, 8))
+
+        def check(parent, text, var, command=None):
+            return ctk.CTkCheckBox(parent, text=text, variable=var, text_color=INK, font=_font(14),
+                                   fg_color=ACCENT, hover_color=RED, border_color=MUTED,
+                                   checkbox_width=20, checkbox_height=20, border_width=2,
+                                   corner_radius=5, command=command)
+
+        def entry(parent, variable, secret=False):
+            return ctk.CTkEntry(parent, textvariable=variable, font=_font(13), text_color=INK,
+                                fg_color=PAPER, border_color=EDGE, border_width=1, height=34,
+                                show="*" if secret else "")
+
+        heading("Download options")
+        row = _frame(body)
+        row.pack(fill="x", pady=(0, 9))
+        check(row, "Download subtitles (SRT)", self.subs_var).pack(side="left")
+        _choice(row, self.sub_lang_var,
+                ["en", "es", "fr", "de", "it", "pt", "ja", "ko", "zh", "ru", "ar", "hi"], 80).pack(side="right")
+        check(body, "Remove sponsors with SponsorBlock", self.sponsorblock_var).pack(anchor="w")
+        _label(body, "Cookies file (optional)", 13, DETAIL).pack(anchor="w", pady=(14, 4))
+        row = _frame(body)
+        row.pack(fill="x", pady=(0, 14))
+        _button(row, "Browse", self._browse_cookies, width=85, style="outline").pack(side="right", padx=(8, 0))
+        entry(row, self.cookie_var).pack(side="left", fill="x", expand=True)
+        if upload_folder_to_telegram:
+            opts = _frame(body)
+            opts.grid_columnconfigure(1, weight=1)
+
+            def toggle():
+                if self.telegram_var.get():
+                    opts.pack(fill="x", before=divider, pady=(10, 0))
+                else:
+                    opts.pack_forget()
+
+            check(body, "Upload output folder to Telegram after download",
+                  self.telegram_var, toggle).pack(anchor="w")
+            for i, (name, var) in enumerate([
+                ("Bot token", self.telegram_token_var), ("Channel", self.telegram_channel_var),
+                ("Topic ID", self.telegram_topic_var), ("Albums", self.telegram_album_var),
+                ("Upload workers", self.telegram_workers_var)
+            ]):
+                _label(opts, name, 13, DETAIL).grid(row=i, column=0, sticky="w", padx=(0, 12))
+                if i < 3:
+                    control = entry(opts, var, i == 0)
+                else:
+                    values = ["No", "5 per message", "10 per message"] if i == 3 else [
+                        str(j) for j in range(1, 17)]
+                    control = _choice(opts, var, values)
+                control.grid(row=i, column=1, sticky="ew", pady=3)
+        divider = _frame(body, LINE)
+        divider.pack(fill="x", pady=(18, 0))
+        if upload_folder_to_telegram:
+            toggle()
+        heading("Download engine")
+        row = _frame(body)
+        row.pack(fill="x")
+        _label(row, "", 13, DETAIL, textvariable=self.version_var).pack(side="left")
+        _button(row, "Update yt-dlp", self._update_ytdlp_clicked, width=120, style="outline").pack(side="right")
+        _label(body, "", 13, MUTED, textvariable=self.ffmpeg_status_var).pack(anchor="w", pady=(2, 8))
+        _frame(body, LINE).pack(fill="x", pady=(8, 0))
+        heading("Playlist support")
+        _label(body, "Use YouTube channels, YouTube Music playlists or JioSaavn audio links. "
+               "Direct Spotify and Gaana playlist downloads are unavailable.",
+               13, DETAIL, wraplength=390, justify="left").pack(anchor="w", pady=(0, 10))
+
+    def _browse_cookies(self):
+        path = filedialog.askopenfilename(parent=self._settings, title="Select cookies.txt (Netscape format)",
+                                          filetypes=[("Text files", "*.txt"), ("All files", "*.*")])
+        if path:
+            self.cookie_var.set(path)
 
     def _check_ffmpeg_health(self):
         def check():
             maybe_refresh_ffmpeg(self._writable_root)
             status = get_ffmpeg_status()
-            try:
-                self.after(0, lambda: self._set_ffmpeg_status(status))
-            except (RuntimeError, tk.TclError):
-                pass
-
+            label = "FFmpeg ready" if status["ready"] else "FFmpeg unavailable"
+            self._callbacks.put((self.ffmpeg_status_var.set, (label,)))
         threading.Thread(target=check, daemon=True).start()
 
-    def _build_ui(self):
-        self._build_workbench()
-        return
-        self.grid_columnconfigure(0, weight=1)
-        self.grid_rowconfigure(0, weight=0)
-        self.grid_rowconfigure(1, weight=0)
-        self.grid_rowconfigure(2, weight=0)
-        self.grid_rowconfigure(3, weight=1)
-        self.grid_rowconfigure(4, weight=0)
-        self.bind("<Configure>", self._on_self_configure)
+    def _check_ytdlp_update_available(self):
+        def check():
+            from packaging.version import Version, InvalidVersion
+            current = get_current_version()
+            latest = get_latest_version()
+            try:
+                if latest and Version(latest) > Version(current):
+                    self._callbacks.put((self.version_var.set, (f"yt-dlp  {current}  ·  Update available",)))
+            except InvalidVersion:
+                pass
+        threading.Thread(target=check, daemon=True).start()
 
-        top_bar = ctk.CTkFrame(self, fg_color="transparent")
-        top_bar.grid(row=0, column=0, sticky="ew", padx=15, pady=(10, 4))
-
-        ctk.CTkLabel(
-            top_bar, text="YouTube Downloader",
-            font=ctk.CTkFont(size=20, weight="bold"),
-        ).pack(side="left")
-
-        self.theme_switch = ctk.CTkSwitch(
-            top_bar, text="Dark Mode", command=self._toggle_theme,
-            font=ctk.CTkFont(size=12),
-        )
-        self.theme_switch.pack(side="right")
-        self.theme_switch.select()
-
-        # Scrollable settings (URL → workers); height adjusted on resize
-        self.settings_scroll = ctk.CTkScrollableFrame(
-            self, fg_color=PANEL_BG, corner_radius=8, height=250,
-            scrollbar_button_color=("#CBD5E1", "#334155"),
-            scrollbar_button_hover_color=("#94A3B8", "#475569"),
-        )
-        self.settings_scroll.grid(row=1, column=0, sticky="nsew", padx=15, pady=(0, 6))
-        sc = self.settings_scroll
-
-        ctk.CTkLabel(
-            sc,
-            text="Video URL (YouTube, Instagram, TikTok, and 1800+ sites):",
-            font=ctk.CTkFont(size=13),
-        ).pack(anchor="w")
-        url_frame = ctk.CTkFrame(sc, fg_color="transparent")
-        url_frame.pack(fill="x", pady=(2, 8))
-        self.url_var = tk.StringVar()
-        self.url_entry = ctk.CTkEntry(
-            url_frame, textvariable=self.url_var,
-            placeholder_text="https://www.youtube.com/watch?v=... or any supported URL",
-            height=36,
-        )
-        self.url_entry.pack(side="left", fill="x", expand=True, padx=(0, 6))
-        ctk.CTkButton(
-            url_frame, text="Paste", width=70, height=36,
-            command=self._paste_url,
-        ).pack(side="left", padx=(0, 6))
-        ctk.CTkButton(
-            url_frame, text="Fetch preview", width=100, height=36,
-            command=self._fetch_preview,
-        ).pack(side="left")
-
-        self.preview_frame = ctk.CTkFrame(sc, fg_color=PANEL_ALT_BG, corner_radius=8)
-        self.preview_frame.pack(fill="x", pady=(0, 8))
-        self.preview_inner = ctk.CTkFrame(self.preview_frame, fg_color="transparent")
-        self.preview_inner.pack(fill="x", padx=8, pady=8)
-        self.preview_thumb_label = ctk.CTkLabel(
-            self.preview_inner, text="", width=140, height=79,
-        )
-        self.preview_thumb_label.pack(side="left", padx=(0, 10))
-        self.preview_title_var = tk.StringVar(value="")
-        self.preview_title_label = ctk.CTkLabel(
-            self.preview_inner, textvariable=self.preview_title_var,
-            font=ctk.CTkFont(size=12), wraplength=360, anchor="w", justify="left",
-        )
-        self.preview_title_label.pack(side="left", fill="x", expand=True)
-        self._preview_image = None
-        self._preview_temp_file = None
-
-        fmt_frame = ctk.CTkFrame(sc, fg_color="transparent")
-        fmt_frame.pack(fill="x", pady=(0, 6))
-        ctk.CTkLabel(
-            fmt_frame, text="Format:", font=ctk.CTkFont(size=13),
-        ).pack(side="left", padx=(0, 10))
-        self.format_var = tk.StringVar(value=FORMAT_AUDIO)
-        ctk.CTkRadioButton(
-            fmt_frame, text="Audio", variable=self.format_var,
-            value=FORMAT_AUDIO, command=self._on_format_change,
-        ).pack(side="left", padx=(0, 12))
-        ctk.CTkRadioButton(
-            fmt_frame, text="Video (MP4)", variable=self.format_var,
-            value=FORMAT_MP4, command=self._on_format_change,
-        ).pack(side="left")
-
-        self.options_container = ctk.CTkFrame(sc, fg_color="transparent")
-        self.options_container.pack(fill="x", pady=(0, 6))
-
-        self.audio_options = ctk.CTkFrame(self.options_container, fg_color="transparent")
-        ctk.CTkLabel(
-            self.audio_options, text="Audio format:", font=ctk.CTkFont(size=13),
-        ).pack(side="left", padx=(0, 8))
-        self.audio_fmt_var = tk.StringVar(value=AUDIO_FORMATS[0][0])
-        ctk.CTkComboBox(
-            self.audio_options, variable=self.audio_fmt_var,
-            values=[a[0] for a in AUDIO_FORMATS], state="readonly", width=200,
-        ).pack(side="left")
-
-        self.video_options = ctk.CTkFrame(self.options_container, fg_color="transparent")
-        ctk.CTkLabel(
-            self.video_options, text="Video quality:", font=ctk.CTkFont(size=13),
-        ).pack(side="left", padx=(0, 8))
-        self.quality_var = tk.StringVar(value=MP4_QUALITIES[0][0])
-        ctk.CTkComboBox(
-            self.video_options, variable=self.quality_var,
-            values=[q[0] for q in MP4_QUALITIES], state="readonly", width=200,
-        ).pack(side="left")
-
-        self._on_format_change()
-
-        ctk.CTkLabel(
-            sc, text="Output folder:", font=ctk.CTkFont(size=13),
-        ).pack(anchor="w")
-        out_frame = ctk.CTkFrame(sc, fg_color="transparent")
-        out_frame.pack(fill="x", pady=(2, 6))
-        self.out_var = tk.StringVar(value=os.path.abspath("downloads"))
-        ctk.CTkEntry(
-            out_frame, textvariable=self.out_var, height=36,
-        ).pack(side="left", fill="x", expand=True, padx=(0, 6))
-        ctk.CTkButton(
-            out_frame, text="Browse", width=80, height=36,
-            command=self._browse_output,
-        ).pack(side="left")
-
-        cookie_frame = ctk.CTkFrame(sc, fg_color="transparent")
-        cookie_frame.pack(fill="x", pady=(0, 6))
-        self.cookie_var = tk.StringVar(value="")
-        ctk.CTkLabel(
-            cookie_frame, text="Cookies:", font=ctk.CTkFont(size=13),
-        ).pack(side="left", padx=(0, 8))
-        ctk.CTkEntry(
-            cookie_frame, textvariable=self.cookie_var, height=32,
-            placeholder_text="No cookie file",
-        ).pack(side="left", fill="x", expand=True, padx=(0, 6))
-        ctk.CTkButton(
-            cookie_frame, text="Load cookies…", width=100, height=32,
-            command=self._browse_cookies,
-        ).pack(side="left")
-
-        sub_frame = ctk.CTkFrame(sc, fg_color="transparent")
-        sub_frame.pack(fill="x", pady=(0, 6))
-        sub_frame.grid_columnconfigure(4, weight=1)
-        self.subs_var = tk.BooleanVar(value=False)
-        ctk.CTkCheckBox(
-            sub_frame, text="Download subtitles (SRT)", variable=self.subs_var,
-            font=ctk.CTkFont(size=13),
-        ).grid(row=0, column=0, sticky="w", padx=(0, 12), pady=(0, 4))
-        ctk.CTkLabel(
-            sub_frame, text="Language:", font=ctk.CTkFont(size=13),
-        ).grid(row=0, column=1, sticky="w", padx=(0, 6), pady=(0, 4))
-        self.sub_lang_var = tk.StringVar(value="en")
-        sub_lang_options = [
-            "en", "es", "fr", "de", "it", "pt", "ja", "ko", "zh", "ru", "ar", "hi",
-        ]
-        ctk.CTkComboBox(
-            sub_frame, variable=self.sub_lang_var,
-            values=sub_lang_options, state="readonly", width=80,
-        ).grid(row=0, column=2, sticky="w", padx=(0, 16), pady=(0, 4))
-        self.sponsorblock_var = tk.BooleanVar(value=False)
-        ctk.CTkCheckBox(
-            sub_frame, text="Remove sponsors (SponsorBlock)", variable=self.sponsorblock_var,
-            font=ctk.CTkFont(size=13),
-        ).grid(row=1, column=0, columnspan=5, sticky="w")
-
-        parallel_frame = ctk.CTkFrame(sc, fg_color="transparent")
-        parallel_frame.pack(fill="x", pady=(0, 8))
-        ctk.CTkLabel(
-            parallel_frame, text="Parallel downloads:", font=ctk.CTkFont(size=13),
-        ).pack(side="left", padx=(0, 8))
-        self.workers_var = tk.StringVar(value=str(DEFAULT_WORKERS))
-        ctk.CTkOptionMenu(
-            parallel_frame, variable=self.workers_var,
-            values=[str(i) for i in range(1, MAX_WORKERS + 1)], width=60,
-        ).pack(side="left", padx=(0, 8))
-        ctk.CTkLabel(
-            parallel_frame, text=f"(1 = sequential, up to {MAX_WORKERS})",
-            text_color=MUTED_TEXT, font=ctk.CTkFont(size=11),
-        ).pack(side="left")
-
-        # Telegram (same vars; UI lives in tab — built after tabview exists)
-        self.telegram_var = tk.BooleanVar(value=False)
-        self.telegram_token_var = tk.StringVar(
-            value=os.environ.get("TELEGRAM_BOT_TOKEN", ""),
-        )
-        self.telegram_channel_var = tk.StringVar(value="@wing_karaoke")
-        self.telegram_topic_var = tk.StringVar(value="")
-        self.telegram_album_var = tk.StringVar(value="No")
-        self.telegram_workers_var = tk.StringVar(value="5")
-
-        # Runtime strip: always visible (not inside scroll)
-        runtime = ctk.CTkFrame(self, fg_color="transparent")
-        runtime.grid(row=2, column=0, sticky="ew", padx=15, pady=(0, 4))
-
-        btn_frame = ctk.CTkFrame(runtime, fg_color="transparent")
-        btn_frame.pack(fill="x", pady=(2, 4))
-        self.download_btn = ctk.CTkButton(
-            btn_frame, text="Download", width=108, height=36,
-            command=self._start_download,
-            fg_color="#2563eb", hover_color="#1d4ed8",
-        )
-        self.download_btn.pack(side="left", padx=(0, 6))
-        ctk.CTkButton(
-            btn_frame, text="Add Queue", width=96, height=36,
-            command=self._add_to_queue,
-            fg_color="#64748b", hover_color="#475569",
-        ).pack(side="left", padx=(0, 6))
-        self.cancel_btn = ctk.CTkButton(
-            btn_frame, text="Cancel", width=84, height=36,
-            command=self._cancel_download, state="disabled",
-            fg_color="#dc2626", hover_color="#b91c1c",
-        )
-        self.cancel_btn.pack(side="left", padx=(0, 6))
-        self.retry_btn = ctk.CTkButton(
-            btn_frame, text="Retry Failed", width=104, height=36,
-            command=self._retry_failed, state="disabled",
-            fg_color="#d97706", hover_color="#b45309",
-        )
-        self.retry_btn.pack(side="left", padx=(0, 6))
-        self.open_folder_btn = ctk.CTkButton(
-            btn_frame, text="Open Folder", width=96, height=36,
-            command=self._open_folder, state="disabled",
-            fg_color="#059669", hover_color="#047857",
-        )
-        self.open_folder_btn.pack(side="left")
-
-        stats_frame = ctk.CTkFrame(runtime, fg_color="transparent")
-        stats_frame.pack(fill="x", pady=(0, 2))
-        self.stats_var = tk.StringVar(value="")
-        ctk.CTkLabel(
-            stats_frame, textvariable=self.stats_var,
-            font=ctk.CTkFont(size=12, weight="bold"),
-        ).pack(side="left")
-        self.speed_var = tk.StringVar(value="")
-        ctk.CTkLabel(
-            stats_frame, textvariable=self.speed_var,
-            font=ctk.CTkFont(size=12),
-            text_color=("#1d4ed8", "#60a5fa"),
-        ).pack(side="right")
-
-        self.overall_progress = ctk.CTkProgressBar(runtime, height=8)
-        self.overall_progress.pack(fill="x", pady=(2, 2))
-        self.overall_progress.set(0)
-
-        self.tabview = ctk.CTkTabview(self, fg_color=PANEL_BG, corner_radius=8)
-        self.tabview.grid(row=3, column=0, sticky="nsew", padx=15, pady=(0, 4))
-        self.tabview.add("Progress")
-        self.tabview.add("Log")
-        self.tabview.add("Summary")
-        self.tabview.add("Queue")
-        self.tabview.add("History")
-
-        tab_prog = self.tabview.tab("Progress")
-        tab_prog.grid_columnconfigure(0, weight=1)
-        tab_prog.grid_rowconfigure(0, weight=1)
-        self.downloads_scroll = ctk.CTkScrollableFrame(
-            tab_prog, fg_color="transparent", corner_radius=0,
-        )
-        self.downloads_scroll.grid(row=0, column=0, sticky="nsew", padx=4, pady=4)
-        self._rows_container = ctk.CTkFrame(
-            self.downloads_scroll, fg_color="transparent",
-        )
-        self._rows_container.pack(fill="x", expand=True)
-        ctk.CTkLabel(
-            tab_prog,
-            text="Per-item progress above — technical output on the Log tab.",
-            font=ctk.CTkFont(size=11),
-            text_color=("gray40", "#8899A8"),
-        ).grid(row=1, column=0, sticky="w", padx=6, pady=(0, 4))
-
-        self.log_text = ctk.CTkTextbox(
-            self.tabview.tab("Log"), state="disabled",
-            font=ctk.CTkFont(family="Consolas", size=12),
-        )
-        self.log_text.pack(fill="both", expand=True, padx=4, pady=4)
-
-        tab_sum = self.tabview.tab("Summary")
-        tab_sum.grid_columnconfigure(0, weight=1)
-        tab_sum.grid_rowconfigure(0, weight=1)
-        tab_sum.grid_rowconfigure(1, weight=2)
-        self.summary_rows_scroll = ctk.CTkScrollableFrame(
-            tab_sum, fg_color="transparent", corner_radius=0,
-        )
-        self.summary_rows_scroll.grid(row=0, column=0, sticky="nsew", padx=4, pady=(4, 2))
-        self._summary_rows_inner = ctk.CTkFrame(
-            self.summary_rows_scroll, fg_color="transparent",
-        )
-        self._summary_rows_inner.pack(fill="x", expand=True)
-        self.summary_text = ctk.CTkTextbox(
-            tab_sum, state="disabled",
-            font=ctk.CTkFont(family="Consolas", size=12),
-        )
-        self.summary_text.grid(row=1, column=0, sticky="nsew", padx=4, pady=(2, 4))
-
-        tab_queue = self.tabview.tab("Queue")
-        queue_frame = ctk.CTkFrame(tab_queue, fg_color="transparent")
-        queue_frame.pack(fill="both", expand=True)
-        queue_frame.grid_columnconfigure(0, weight=1)
-        queue_frame.grid_rowconfigure(1, weight=1)
-        ctk.CTkLabel(
-            queue_frame, text="Queued URLs (downloaded one after another):",
-            font=ctk.CTkFont(size=13),
-        ).grid(row=0, column=0, sticky="w")
-        self.queue_text = ctk.CTkTextbox(
-            queue_frame, state="disabled",
-            font=ctk.CTkFont(family="Consolas", size=11),
-        )
-        self.queue_text.grid(row=1, column=0, sticky="nsew", pady=(4, 8))
-        qbtn_frame = ctk.CTkFrame(queue_frame, fg_color="transparent")
-        qbtn_frame.grid(row=2, column=0, sticky="ew")
-        ctk.CTkButton(
-            qbtn_frame, text="Start Queue", width=100,
-            command=self._start_queue,
-        ).pack(side="left", padx=(0, 8))
-        ctk.CTkButton(
-            qbtn_frame, text="Clear Queue", width=100,
-            fg_color="#b91c1c", hover_color="#991b1b", command=self._clear_queue,
-        ).pack(side="left")
-
-        tab_hist = self.tabview.tab("History")
-        hist_frame = ctk.CTkFrame(tab_hist, fg_color="transparent")
-        hist_frame.pack(fill="both", expand=True)
-        hist_frame.grid_columnconfigure(0, weight=1)
-        hist_frame.grid_rowconfigure(0, weight=1)
-        self.history_text = ctk.CTkTextbox(
-            hist_frame, state="disabled",
-            font=ctk.CTkFont(family="Consolas", size=11),
-        )
-        self.history_text.grid(row=0, column=0, sticky="nsew")
-        hist_btn_frame = ctk.CTkFrame(hist_frame, fg_color="transparent")
-        hist_btn_frame.grid(row=1, column=0, sticky="ew", pady=(4, 0))
-        ctk.CTkButton(
-            hist_btn_frame, text="Refresh", width=80,
-            command=self._refresh_history,
-        ).pack(side="left", padx=(0, 8))
-        ctk.CTkButton(
-            hist_btn_frame, text="Clear history", width=100,
-            fg_color="#b91c1c", hover_color="#991b1b", command=self._clear_history,
-        ).pack(side="left")
-
-        footer = ctk.CTkFrame(self, fg_color="transparent")
-        footer.grid(row=4, column=0, sticky="ew", padx=15, pady=(2, 8))
-        self.version_var = tk.StringVar(value=f"yt-dlp: {get_current_version()}")
-        ctk.CTkLabel(
-            footer, textvariable=self.version_var,
-            font=ctk.CTkFont(size=11), text_color=MUTED_TEXT,
-        ).pack(side="left")
-        ctk.CTkButton(
-            footer, text="Update yt-dlp", width=100, height=28,
-            command=self._update_ytdlp_clicked,
-            fg_color="#475569", hover_color="#334155",
-        ).pack(side="right")
-
-        self.after_idle(self._resize_settings_scroll)
-
-    # ------------------------------------------------------------------ helpers
     def _update_ytdlp_clicked(self):
-        def do_update():
-            def progress(msg: str):
-                self.after(0, lambda: self._log(f"[yt-dlp update] {msg}"))
-            ok, message = update_ytdlp(self._writable_root, progress_callback=progress)
-            self.after(0, lambda: _done(ok, message))
-        def _done(ok: bool, message: str):
+        if self._running or getattr(self, "_updating", False):
+            messagebox.showinfo("Update yt-dlp", "Wait for the current task to finish.", parent=self._settings)
+            return
+        self._updating = True
+        self.version_var.set("Updating yt-dlp…")
+
+        def update():
+            ok, message = update_ytdlp(self._writable_root)
+            self._callbacks.put((done, (ok, message)))
+
+        def done(ok, message):
+            self._updating = False
+            self.version_var.set("Restart to use the update" if ok else "yt-dlp  " + get_current_version())
+            parent = self._settings if self._settings.winfo_exists() else self.winfo_toplevel()
             if ok:
-                messagebox.showinfo("yt-dlp updated", message)
-                self.version_var.set("yt-dlp: updated — restart app to use new version")
+                messagebox.showinfo("yt-dlp updated", message, parent=parent)
             else:
-                messagebox.showerror("Update failed", message)
-        self._log("[yt-dlp update] Checking for update...")
-        threading.Thread(target=do_update, daemon=True).start()
+                messagebox.showerror("Update failed", message, parent=parent)
 
-    # ------------------------------------------------------------------ helpers (continued)
-    def _toggle_theme(self):
-        ctk.set_appearance_mode("dark" if self.theme_switch.get() else "light")
+        threading.Thread(target=update, daemon=True).start()
 
-    def _on_telegram_toggle(self):
-        if not getattr(self, "telegram_opts", None):
+    def _upload(self):
+        token = self.telegram_token_var.get().strip()
+        channel = self.telegram_channel_var.get().strip()
+        if not token or not channel:
+            self._log("Telegram needs a bot token and a channel. Upload skipped.")
             return
-        enabled = self.telegram_var.get()
-        if enabled:
-            if not self.telegram_opts.winfo_manager():
-                self.telegram_opts.pack(fill="x", pady=(8, 0))
-        else:
-            self.telegram_opts.pack_forget()
-        for child in self.telegram_opts.winfo_children():
-            if isinstance(child, ctk.CTkLabel):
-                continue
-            try:
-                child.configure(state="normal" if enabled else "disabled")
-            except (tk.TclError, TypeError, ValueError):
-                pass
-
-    def _telegram_upload_done(self, ok: int, fail: int, error: str | None = None) -> None:
-        self._telegram_uploading = False
-        if error:
-            self._log(f"[Telegram] Upload failed: {error}")
-        else:
-            self._log(f"[Telegram] Upload done. Uploaded: {ok}, Failed: {fail}")
-        self._set_running(self._running)
-
-    def _on_format_change(self):
-        if self.format_var.get() == FORMAT_AUDIO:
-            self.video_options.pack_forget()
-            self.audio_options.pack(fill="x")
-        else:
-            self.audio_options.pack_forget()
-            self.video_options.pack(fill="x")
-
-    def _paste_url(self):
-        try:
-            text = self.clipboard_get()
-            if text:
-                self.url_var.set(text.strip())
-        except Exception:
-            pass
-
-    def _fetch_preview(self):
-        url = self.url_var.get().strip()
-        if not is_supported_url(url):
-            messagebox.showwarning("Invalid URL", "Enter a valid http(s) URL first.")
-            return
-        self.preview_title_var.set("Fetching...")
-        if self._preview_image:
-            self.preview_thumb_label.configure(image=None, text="")
-            self._preview_image = None
-        if self._preview_temp_file and os.path.isfile(self._preview_temp_file):
-            try:
-                os.unlink(self._preview_temp_file)
-            except Exception:
-                pass
-            self._preview_temp_file = None
-
-        def do_fetch():
-            preview = get_video_preview(url)
-            self.after(0, lambda: self._show_preview(preview))
-
-        threading.Thread(target=do_fetch, daemon=True).start()
-
-    def _show_preview(self, preview):
-        if preview is None:
-            self.preview_title_var.set("Could not load preview.")
-            return
-        self.preview_title_var.set(preview.get("title") or "Unknown")
-        thumb_url = preview.get("thumbnail") or ""
-        if not thumb_url:
-            self.preview_thumb_label.configure(image=None, text="No image")
-            return
-        try:
-            path = tempfile.NamedTemporaryFile(suffix=".jpg", delete=False).name
-            self._preview_temp_file = path
-            urllib.request.urlretrieve(thumb_url, path)
-            img = ctk.CTkImage(light_image=path, dark_image=path, size=(140, 79))
-            self._preview_image = img
-            self.preview_thumb_label.configure(image=img, text="")
-        except Exception:
-            self.preview_thumb_label.configure(image=None, text="Image load failed")
-
-    def _on_drop(self, event):
-        """Handle URL (or file path) dropped onto the window."""
-        data = (event.data or "").strip()
-        if not data:
-            return
-        # Browser often gives one URL per line or in braces
-        for part in data.replace("{", " ").replace("}", " ").split():
-            part = part.strip()
-            if part.startswith("http://") or part.startswith("https://"):
-                self.url_var.set(part)
-                return
-        if data.startswith("http://") or data.startswith("https://"):
-            self.url_var.set(data)
-            return
-        # Single file path (e.g. from Explorer)
-        if "\n" in data:
-            data = data.split("\n")[0].strip()
-        if data and (data.startswith("http://") or data.startswith("https://")):
-            self.url_var.set(data)
-
-    def _browse_output(self):
-        path = filedialog.askdirectory(
-            title="Select output folder", initialdir=self.out_var.get())
-        if path:
-            self.out_var.set(path)
-
-    def _browse_cookies(self):
-        path = filedialog.askopenfilename(
-            title="Select cookies.txt (Netscape format)",
-            filetypes=[("Text files", "*.txt"), ("All files", "*.*")],
-        )
-        if path:
-            self.cookie_var.set(path)
-
-    def _open_folder(self):
-        folder = self.out_var.get().strip()
-        if folder and os.path.isdir(folder):
-            os.startfile(folder)
-
-    def _log(self, msg: str):
-        self.log_text.configure(state="normal")
-        self.log_text.insert("end", msg + "\n")
-        self.log_text.see("end")
-        self.log_text.configure(state="disabled")
-
-    def _clear_log(self):
-        self.log_text.configure(state="normal")
-        self.log_text.delete("1.0", "end")
-        self.log_text.configure(state="disabled")
-
-    @staticmethod
-    def _parse_track_percent_payload(payload):
-        if len(payload) >= 5:
-            return payload[0], payload[1], payload[2], payload[3], payload[4]
-        idx, pct, speed = payload[0], payload[1], payload[2]
-        return idx, pct, speed, None, None
-
-    def _truncate_title(self, title: str, max_len: int = 64) -> str:
-        t = (title or "").strip() or "Untitled"
-        if len(t) <= max_len:
-            return t
-        return t[: max_len - 1] + "…"
-
-    def _meta_detail_str(self) -> str:
-        if self.format_var.get() == FORMAT_MP4:
-            return f"Video · {self.quality_var.get()}"
-        return f"Audio · {self.audio_fmt_var.get()}"
-
-    def _clear_download_rows(self) -> None:
-        self._track_rows.clear()
-        for w in self._rows_container.winfo_children():
-            w.destroy()
-
-    def _create_track_row(self, track: TrackInfo) -> _TrackRowUI:
-        card = ctk.CTkFrame(
-            self._rows_container,
-            fg_color=("gray92", "gray18"),
-            corner_radius=8,
-        )
-        card.pack(fill="x", pady=(0, 8))
-        title = self._truncate_title(track.title)
-        tl = ctk.CTkLabel(
-            card,
-            text=f"{track.index}. {title}",
-            font=ctk.CTkFont(size=13, weight="bold"),
-            anchor="w",
-        )
-        tl.pack(fill="x", padx=10, pady=(8, 2))
-        out_base = os.path.basename(self.out_var.get().strip() or "downloads")
-        ml = ctk.CTkLabel(
-            card,
-            text=f"{self._meta_detail_str()}  ·  folder: {out_base}",
-            font=ctk.CTkFont(size=11),
-            text_color=("gray35", "#AAB0B8"),
-            anchor="w",
-        )
-        ml.pack(fill="x", padx=10, pady=(0, 2))
-        sl = ctk.CTkLabel(
-            card, text="Queued", font=ctk.CTkFont(size=12), anchor="w",
-        )
-        sl.pack(fill="x", padx=10, pady=(2, 2))
-        bl = ctk.CTkLabel(
-            card, text="", font=ctk.CTkFont(size=11),
-            text_color=("gray40", "#8B98A8"),
-            anchor="w",
-        )
-        bl.pack(fill="x", padx=10, pady=(0, 4))
-        bar = ctk.CTkProgressBar(card, height=8)
-        bar.pack(fill="x", padx=10, pady=(0, 10))
-        bar.set(0)
-        return _TrackRowUI(card, tl, ml, sl, bl, bar)
-
-    def _rebuild_track_rows_from_playlist(self) -> None:
-        r = self._playlist_result
-        if not r or not r.tracks:
-            return
-        self._clear_download_rows()
-        for t in r.tracks:
-            self._track_rows[t.index] = self._create_track_row(t)
-            row = self._track_rows[t.index]
-            if t.status == "done":
-                row.set_done()
-            elif t.status == "failed":
-                row.set_failed(t.error or "")
-            elif t.status == "downloading":
-                row.set_downloading()
-            else:
-                row.set_queued()
-
-    def _populate_summary_visual(self) -> None:
-        for w in self._summary_rows_inner.winfo_children():
-            w.destroy()
-        r = self._playlist_result
-        if not r or not r.tracks:
-            return
-        for t in r.tracks:
-            fr = ctk.CTkFrame(
-                self._summary_rows_inner,
-                fg_color=("gray92", "gray18"),
-                corner_radius=6,
-            )
-            fr.pack(fill="x", pady=(0, 6))
-            if t.status == "done":
-                st = "Done"
-            elif t.status == "failed":
-                st = "Failed"
-            else:
-                st = t.status or "—"
-            ctk.CTkLabel(
-                fr,
-                text=f"{t.index}. {self._truncate_title(t.title, 56)} — {st}",
-                font=ctk.CTkFont(size=12),
-                anchor="w",
-            ).pack(fill="x", padx=8, pady=6)
-            if t.status == "failed" and t.error:
-                ctk.CTkLabel(
-                    fr,
-                    text=(t.error[:120] + "…") if len(t.error) > 120 else t.error,
-                    font=ctk.CTkFont(size=11),
-                    text_color="#ef4444",
-                    anchor="w",
-                ).pack(fill="x", padx=8, pady=(0, 6))
-
-    def _update_stats(self):
-        r = self._playlist_result
-        if not r:
-            self.stats_var.set("")
-            self.overall_progress.set(0)
-            return
-        self.stats_var.set(
-            f"Total: {r.total}  |  Done: {r.done_count}  |  "
-            f"Failed: {r.failed_count}  |  "
-            f"Remaining: {r.total - r.done_count - r.failed_count}"
-        )
-        if r.total > 0:
-            self.overall_progress.set(
-                (r.done_count + r.failed_count) / r.total)
-
-    # ------------------------------------------------------------------ download
-    def _add_to_queue(self):
-        url = self.url_var.get().strip()
-        if not is_supported_url(url):
-            messagebox.showwarning("Invalid URL", "Enter a valid http(s) URL first.")
-            return
-        self._download_queue.append(url)
-        self._refresh_queue_display()
-
-    def _refresh_queue_display(self):
-        self.queue_text.configure(state="normal")
-        self.queue_text.delete("1.0", "end")
-        for i, u in enumerate(self._download_queue, 1):
-            self.queue_text.insert("end", f"{i}. {u}\n")
-        self.queue_text.configure(state="disabled")
-
-    def _clear_queue(self):
-        self._download_queue.clear()
-        self._refresh_queue_display()
-
-    def _start_queue(self):
-        if not self._download_queue:
-            messagebox.showinfo("Queue empty", "Add URLs to the queue first.")
-            return
-        if self._running:
-            messagebox.showinfo("Busy", "A download is already running.")
-            return
-        out_dir = self.out_var.get().strip()
-        if not out_dir:
-            messagebox.showerror("Error", "Please choose an output folder.")
-            return
-        try:
-            os.makedirs(out_dir, exist_ok=True)
-        except Exception as e:
-            messagebox.showerror("Error", f"Cannot create output folder: {e}")
-            return
-        self._queue_running = True
-        self._start_next_queued_download()
-
-    def _start_next_queued_download(self):
-        if not self._download_queue:
-            self._queue_running = False
-            self._log("\n--- Queue finished ---")
-            self._set_running(False)
-            return
-        url = self._download_queue.pop(0)
-        self._refresh_queue_display()
-        self.url_var.set(url)
-        self._log(f"\n--- Queue: downloading ({len(self._download_queue)} left) ---")
-        self._clear_log()
-        self._clear_summary()
-        self.stats_var.set("")
-        self.speed_var.set("")
-        self.overall_progress.set(0)
-        self._playlist_result = None
-        self._set_running(True)
-        self.tabview.set("Progress")
-        self._cancel_event = threading.Event()
-        sub_langs = [self.sub_lang_var.get().strip()] if self.subs_var.get() else None
-        self._msg_queue, self._cancel_event = start_download(
-            url=url,
-            output_dir=self.out_var.get().strip(),
-            format_type=self.format_var.get(),
-            quality_name=self.quality_var.get(),
-            max_workers=int(self.workers_var.get()),
-            cancel_event=self._cancel_event,
-            audio_format_name=self.audio_fmt_var.get(),
-            write_subs=bool(sub_langs),
-            sub_langs=sub_langs,
-            remove_sponsors=self.sponsorblock_var.get(),
-            cookiefile=self.cookie_var.get().strip() or None,
-        )
-        self._poll_queue()
-
-    def _start_download(self):
-        url = self.url_var.get().strip()
-        if not is_supported_url(url):
-            messagebox.showerror(
-                "Invalid URL",
-                "Please enter a valid http:// or https:// URL (e.g. YouTube, Instagram, TikTok).")
-            return
-        out_dir = self.out_var.get().strip()
-        if not out_dir:
-            messagebox.showerror("Error", "Please choose an output folder.")
-            return
-        try:
-            os.makedirs(out_dir, exist_ok=True)
-        except Exception as e:
-            messagebox.showerror("Error", f"Cannot create output folder: {e}")
-            return
-
-        self._clear_log()
-        self._clear_summary()
-        self.stats_var.set("")
-        self.speed_var.set("")
-        self.overall_progress.set(0)
-        self._playlist_result = None
-        self._set_running(True)
-        self.tabview.set("Progress")
-
-        self._cancel_event = threading.Event()
-
-        sub_langs = [self.sub_lang_var.get().strip()] if self.subs_var.get() else None
-        self._msg_queue, self._cancel_event = start_download(
-            url=url,
-            output_dir=out_dir,
-            format_type=self.format_var.get(),
-            quality_name=self.quality_var.get(),
-            max_workers=int(self.workers_var.get()),
-            cancel_event=self._cancel_event,
-            audio_format_name=self.audio_fmt_var.get(),
-            write_subs=bool(sub_langs),
-            sub_langs=sub_langs,
-            remove_sponsors=self.sponsorblock_var.get(),
-            cookiefile=self.cookie_var.get().strip() or None,
-        )
-        self._poll_queue()
-
-    def _cancel_download(self):
-        if self._cancel_event:
-            self._cancel_event.set()
-            self._log("Cancelling...")
-            self.cancel_btn.configure(state="disabled")
-
-    def _retry_failed(self):
-        if not self._playlist_result or not self._playlist_result.failed_tracks:
-            messagebox.showinfo(
-                "Nothing to retry",
-                "There are no failed tracks to retry.")
-            return
-        self._clear_log()
-        self._rebuild_track_rows_from_playlist()
-        self._set_running(True)
-        self.tabview.set("Progress")
-        self.speed_var.set("")
-
-        self._cancel_event = threading.Event()
-
-        sub_langs = [self.sub_lang_var.get().strip()] if self.subs_var.get() else None
-        self._msg_queue, self._cancel_event = retry_failed(
-            playlist_result=self._playlist_result,
-            output_dir=self.out_var.get().strip(),
-            format_type=self.format_var.get(),
-            quality_name=self.quality_var.get(),
-            max_workers=int(self.workers_var.get()),
-            cancel_event=self._cancel_event,
-            audio_format_name=self.audio_fmt_var.get(),
-            write_subs=bool(sub_langs),
-            sub_langs=sub_langs,
-            remove_sponsors=self.sponsorblock_var.get(),
-            cookiefile=self.cookie_var.get().strip() or None,
-        )
-        self._poll_queue()
-
-    # ------------------------------------------------------------------ queue
-    def _poll_queue(self):
-        if self._msg_queue is None:
-            return
-        try:
-            while True:
-                msg_type, payload = self._msg_queue.get_nowait()
-                self._handle_message(msg_type, payload)
-                if msg_type == MSG_FINISHED:
-                    return
-        except Empty:
-            pass
-        self._poll_id = self.after(150, self._poll_queue)
-
-    def _handle_message(self, msg_type, payload):
-        if msg_type == MSG_PLAYLIST_INFO:
-            self._playlist_result = payload
-            self._clear_download_rows()
-            for t in payload.tracks:
-                self._track_rows[t.index] = self._create_track_row(t)
-            self._update_stats()
-
-        elif msg_type == MSG_TRACK_START:
-            track: TrackInfo = payload
-            r = self._playlist_result
-            total = r.total if r else "?"
-            self._log(f"[{track.index}/{total}] Downloading: {track.title}")
-            row = self._track_rows.get(track.index)
-            if row:
-                row.set_downloading()
-            self._update_stats()
-
-        elif msg_type == MSG_TRACK_PROGRESS:
-            self._log(payload)
-
-        elif msg_type == MSG_TRACK_PERCENT:
-            idx, pct_float, speed_str, down_b, total_b = self._parse_track_percent_payload(
-                payload)
-            row = self._track_rows.get(idx)
-            if row:
-                row.update_progress(
-                    pct_float, speed_str or "", down_b, total_b,
-                )
-            if speed_str:
-                self.speed_var.set(f"Speed: {speed_str}")
-
-        elif msg_type == MSG_TRACK_PHASE:
-            idx, phase = payload
-            row = self._track_rows.get(idx)
-            if row:
-                row.set_phase(phase)
-
-        elif msg_type == MSG_TRACK_DONE:
-            track: TrackInfo = payload
-            self._log(f"[OK] {track.title}")
-            row = self._track_rows.get(track.index)
-            if row:
-                row.set_done()
-            self._update_stats()
-            try:
-                fmt_detail = self.quality_var.get() if self.format_var.get() == FORMAT_MP4 else self.audio_fmt_var.get()
-                history_add(
-                    self._writable_root,
-                    title=track.title,
-                    url=track.url,
-                    format_type=self.format_var.get(),
-                    format_detail=fmt_detail,
-                    output_dir=self.out_var.get().strip(),
-                )
-            except Exception:
-                pass
-
-        elif msg_type == MSG_TRACK_FAILED:
-            track: TrackInfo = payload
-            self._log(f"[FAILED] {track.title} - {track.error}")
-            row = self._track_rows.get(track.index)
-            if row:
-                row.set_failed(track.error or "")
-            self._update_stats()
-
-        elif msg_type == MSG_LOG:
-            self._log(payload)
-
-        elif msg_type == MSG_FINISHED:
-            self._playlist_result = payload
-            self._on_download_finished()
-
-    def _on_download_finished(self):
-        if self._poll_id:
-            self.after_cancel(self._poll_id)
-            self._poll_id = None
-        self._msg_queue = None
-        self._cancel_event = None
+        self._telegram_uploading = True
         self._set_running(False)
-        self._update_stats()
-        self._build_summary()
-        self._log("\n--- All done ---")
-        self.speed_var.set("")
-        self.tabview.set("Summary")
-        self.open_folder_btn.configure(state="normal")
+        topic = self.telegram_topic_var.get().strip()
+        options = dict(token=token, channel=channel, folder_path=self._job_options["output_dir"],
+                       topic_id=int(topic) if topic.isdigit() else None,
+                       album_size={"5 per message": 5, "10 per message": 10}.get(self.telegram_album_var.get(), 0),
+                       workers=int(self.telegram_workers_var.get()))
 
-        # Only upload to Telegram if user explicitly enabled the option (never by default).
-        if self.telegram_var.get() and upload_folder_to_telegram:
-            token = (self.telegram_token_var.get() or "").strip() or os.environ.get("TELEGRAM_BOT_TOKEN", "")
-            channel = (self.telegram_channel_var.get() or "").strip()
-            if token and channel:
-                out_dir = self.out_var.get().strip()
-                if out_dir and os.path.isdir(out_dir):
-                    topic_s = (self.telegram_topic_var.get() or "").strip()
-                    topic_id = int(topic_s) if topic_s.isdigit() else None
-                    album_map = {"No": 0, "5 per message": 5, "10 per message": 10}
-                    album_size = album_map.get(self.telegram_album_var.get(), 0)
-                    workers = int(self.telegram_workers_var.get() or 5)
-                    self._telegram_uploading = True
+        def upload():
+            def progress(current, total, message):
+                self._callbacks.put((self._log, (f"Telegram  ·  {message}",)))
+            try:
+                ok, failed = upload_folder_to_telegram(**options, progress_callback=progress)
+                message = f"Telegram  ·  {ok} uploaded, {failed} failed"
+            except Exception as exc:
+                message = f"Telegram upload failed: {exc}"
+            self._callbacks.put((self._upload_finished, (message,)))
 
-                    def progress_cb(current: int, total: int, message: str) -> None:
-                        self.after(0, lambda: self._log(f"[Telegram] {message}"))
+        threading.Thread(target=upload, daemon=True).start()
 
-                    def do_upload() -> None:
-                        try:
-                            ok, fail = upload_folder_to_telegram(
-                                token=token,
-                                channel=channel,
-                                folder_path=out_dir,
-                                topic_id=topic_id,
-                                album_size=album_size,
-                                workers=workers,
-                                progress_callback=progress_cb,
-                            )
-                            self.after(0, lambda: self._telegram_upload_done(ok, fail))
-                        except Exception as e:
-                            self.after(0, lambda: self._telegram_upload_done(0, 0, str(e)))
-
-                    threading.Thread(target=do_upload, daemon=True).start()
-                else:
-                    self._log("[Telegram] Output folder not found; upload skipped.")
-            else:
-                self._log("[Telegram] Set bot token and channel to upload after download.")
-
-        if self._queue_running and self._download_queue:
-            self.after(500, self._start_next_queued_download)
-        elif self._queue_running:
-            self._queue_running = False
-            self._log("\n--- Queue finished ---")
-
-    def _set_running(self, running: bool):
-        self._running = running
-        busy = running or self._telegram_uploading
-        self.download_btn.configure(state="disabled" if busy else "normal")
-        self.cancel_btn.configure(state="normal" if running else "disabled")
-        has_failed = (
-            self._playlist_result
-            and self._playlist_result.failed_count > 0
-        ) if not running else False
-        self.retry_btn.configure(state="normal" if has_failed else "disabled")
-        if running:
-            self.open_folder_btn.configure(state="disabled")
-
-    # ------------------------------------------------------------------ summary
-    def _clear_summary(self):
-        for w in self._summary_rows_inner.winfo_children():
-            w.destroy()
-        self.summary_text.configure(state="normal")
-        self.summary_text.delete("1.0", "end")
-        self.summary_text.configure(state="disabled")
-
-    def _build_summary(self):
-        r = self._playlist_result
-        self.summary_text.configure(state="normal")
-        self.summary_text.delete("1.0", "end")
-
-        if not r or not r.tracks:
-            self.summary_text.insert("end", "No tracks were processed.\n")
-            self.summary_text.configure(state="disabled")
-            self._populate_summary_visual()
-            return
-
-        self.summary_text.insert("end", f"Playlist: {r.playlist_title}\n\n")
-        self.summary_text.insert(
-            "end",
-            f"Total: {r.total}   |   Downloaded: {r.done_count}"
-            f"   |   Failed: {r.failed_count}\n\n")
-
-        if r.done_count > 0:
-            self.summary_text.insert("end", "--- Successfully downloaded ---\n")
-            for t in r.tracks:
-                if t.status == "done":
-                    self.summary_text.insert("end", f"  {t.index}. {t.title}\n")
-            self.summary_text.insert("end", "\n")
-
-        if r.failed_count > 0:
-            self.summary_text.insert("end", "--- Failed ---\n")
-            for t in r.tracks:
-                if t.status == "failed":
-                    self.summary_text.insert("end", f"  {t.index}. {t.title}\n")
-                    self.summary_text.insert("end", f"     Error: {t.error}\n")
-            self.summary_text.insert("end", "\n")
-            self.summary_text.insert(
-                "end",
-                "Click \"Retry Failed\" to re-attempt the failed tracks.\n")
-
-        if r.failed_count == 0 and r.done_count == r.total:
-            self.summary_text.insert(
-                "end", "All tracks downloaded successfully!\n")
-
-        self.summary_text.configure(state="disabled")
-        self._populate_summary_visual()
+    def _upload_finished(self, message):
+        self._log(message)
+        self._telegram_uploading = False
+        self._set_running(False)
 
 
-def _patch_ctk_root_drag_drop(root: ctk.CTk) -> bool:
-    """
-    Bind tkinterdnd2 methods onto CTk. Python 3.12+ Tk may use __getattr__
-    delegating to self.tk, which hides BaseWidget.drop_target_register / dnd_bind.
-    """
-    import types
-
-    import tkinter as tk
-    from tkinterdnd2 import TkinterDnD, DND_TEXT
-
+def _enable_drop(root, app):
     try:
-        TkinterDnD._require(root)
-    except Exception:
-        return False
-
-    for _name in (
-        "_substitute_dnd",
-        "_dnd_bind",
-        "dnd_bind",
-        "drop_target_register",
-        "drop_target_unregister",
-    ):
-        _fn = tk.BaseWidget.__dict__.get(_name)
-        if callable(_fn):
-            setattr(root, _name, types.MethodType(_fn, root))
-
-    try:
-        root.drop_target_register(DND_TEXT)
-    except Exception:
-        return False
-    return True
+        from tkinterdnd2 import TkinterDnD, DND_TEXT
+        TkinterDnD.require(root)
+        app.drop_target_register(DND_TEXT)
+        app.dnd_bind("<<Drop>>", app._on_drop)
+    except (ImportError, RuntimeError, tk.TclError) as exc:
+        app._log(f"Drag and drop unavailable: {exc}")
 
 
-def run(writable_root: str = None):
-    ctk.set_appearance_mode("dark")
-    ctk.set_default_color_theme("blue")
-
-    _text = ["gray10", "#DCE4EE"]
-    for widget_type in (
-        "CTkLabel", "CTkCheckBox", "CTkRadioButton", "CTkSwitch",
-    ):
-        if widget_type in ctk.ThemeManager.theme:
-            ctk.ThemeManager.theme[widget_type]["text_color"] = _text
-
-    root = ctk.CTk()
-    try:
-        root.configure(fg_color=APP_BG)
-    except Exception:
-        pass
-
-    use_dnd = False
-    try:
-        use_dnd = _patch_ctk_root_drag_drop(root)
-    except Exception:
-        use_dnd = False
-
+def run(writable_root=None):
+    ctk.set_appearance_mode("light")
+    root = ctk.CTk(fg_color=BG)
     root.title("YouTube Downloader")
-    screen_w = root.winfo_screenwidth()
-    screen_h = root.winfo_screenheight()
-    usable_w = max(1120, screen_w - 80)
-    usable_h = max(640, screen_h - 80)
-    default_w = min(1280, usable_w)
-    default_h = min(720, usable_h)
-    min_w = 1120
-    min_h = 640
-    root.geometry(f"{default_w}x{default_h}")
-    root.minsize(min_w, min_h)
-    if getattr(sys, "frozen", False):
-        base = sys._MEIPASS
-    else:
-        base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    ico = os.path.join(base, "icon.ico")
-    if os.path.isfile(ico):
-        try:
-            root.iconbitmap(ico)
-        except Exception:
-            pass
-
+    scale = ctk.ScalingTracker.get_window_scaling(root)
+    width = min(1120, int(root.winfo_screenwidth() / scale) - 56)
+    height = min(724, int(root.winfo_screenheight() / scale) - 88)
+    root.minsize(850, 520)
+    root.geometry(f"{max(850, width)}x{max(520, height)}")
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[1]))
+    if sys.platform == "win32" and (base / "icon.ico").is_file():
+        root.iconbitmap(str(base / "icon.ico"))
     app = MainWindow(root, writable_root)
-    app.pack(fill="both", expand=True, padx=0, pady=0)
-    if use_dnd:
-        try:
-            root.dnd_bind("<<Drop>>", lambda e: app._on_drop(e))
-        except Exception:
-            pass
+    app.pack(fill="both", expand=True)
+    _enable_drop(root, app)
     root.mainloop()

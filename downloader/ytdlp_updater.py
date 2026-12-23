@@ -40,8 +40,8 @@ def add_updates_to_path(app_root: str) -> bool:
 def get_current_version() -> str:
     """Return the current yt-dlp version string."""
     try:
-        import yt_dlp
-        return getattr(yt_dlp, "__version__", "unknown")
+        from yt_dlp.version import __version__
+        return __version__
     except Exception:
         return "unknown"
 

@@ -11,64 +11,43 @@ Pre-built binaries are available on the [Releases](https://github.com/wingsaberr
 | Windows  | `YT-Downloader-Windows.zip` | Extract and run `YT-Downloader.exe` |
 | macOS    | `YT-Downloader.dmg` | Open the DMG, drag the app to Applications |
 
-FFmpeg is bundled automatically. No Python or extra setup required.
+FFmpeg is bundled automatically. For full YouTube support, see the JavaScript runtime requirement below.
 
 ---
 
 ## How to use
 
-1. **Paste the URL** -- Click the **Paste** button or type a YouTube video / playlist URL.
+1. Paste a link or drop it onto the window. **Preview** checks the first item. You can paste several links separated by spaces or newlines.
+2. Choose **Audio** or **Video** and the format or resolution. Select **Change** to pick a destination folder.
+3. Click **Download** or press Enter. To collect links before starting, choose **Add to queue** or press Shift+Enter, then select **Queue → Start queue**.
+4. **Downloads** shows per-file progress and combined speed. **Cancel** stops new work and interrupts active transfers when they next report progress. A conversion already running may finish. Retry unfinished items from the same tab.
+5. Select **Open folder** to see the files. **History** lets you reuse a link, and **Activity** shows detailed errors.
 
-2. **Choose format**
-   - **Audio** -- Pick from MP3 (320/192 kbps), AAC, FLAC, WAV, or OGG.
-   - **Video (MP4)** -- Pick quality: Best available, 4K, 1080p, 720p, 480p, or 360p.
+### Supported sources
 
-3. **Set output folder** -- Use the default `downloads` folder or click **Browse** to pick another.
+| Source | What to paste |
+| --- | --- |
+| YouTube | Video, playlist, or channel URL such as `https://www.youtube.com/@BlenderStudio`. Use a tab ending in `/videos`, `/shorts` or `/streams` to limit the batch. |
+| YouTube Music | A public `music.youtube.com/playlist?list=…` link. yt-dlp resolves available tracks through YouTube. |
+| JioSaavn | A public song, album or playlist link. Choose Audio. Playlist links include `/featured/…` and `/s/playlist/…`. |
+| Spotify and Gaana | Direct playlist downloads are unavailable. Use the corresponding YouTube Music or JioSaavn playlist if available. |
 
-4. **Parallel downloads** -- Choose 1-8 concurrent workers (default: 3) for playlists.
+Availability can vary by track, region and account. For more sites, see [yt-dlp's supported extractors](https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md).
 
-5. **Download** -- Click **Download**. Visual progress bars show per-track and overall progress with live speed display.
+### Download speed and formats
 
-6. **Cancel / Retry** -- Click **Cancel** to abort, or **Retry Failed** to re-attempt only the tracks that failed.
-
-7. **Open Folder** -- After downloading, click **Open Folder** to jump straight to your files.
-
-### Tips
-
-- **Playlists**: Paste the playlist URL; all videos download with the same format and quality.
-- **Single video**: Paste a normal watch URL; one file will be created.
-- **Dark/Light mode**: Toggle the switch in the top-right corner.
-
----
-
-## Features
-
-| Feature             | Details                                                    |
-|---------------------|------------------------------------------------------------|
-| Audio formats       | MP3 (320/192 kbps), AAC (256 kbps), FLAC, WAV, OGG (256 kbps) |
-| Video format        | MP4 -- Best, 4K, 1080p, 720p, 480p, 360p                  |
-| Playlists           | Yes, with per-track progress and summary report            |
-| Parallel downloads  | 1-8 concurrent tracks (default: 3)                        |
-| Cancel downloads    | Stop all in-flight downloads instantly                     |
-| Retry failed        | One-click retry for only the failed tracks                 |
-| Paste from clipboard| Paste button next to the URL field                         |
-| Open output folder  | Button to open the download folder in Explorer / Finder    |
-| Progress bars       | Overall + per-track visual progress bars                   |
-| Download speed      | Live speed display (KB/s, MB/s)                            |
-| Dark / Light mode   | Toggle switch, defaults to dark                            |
-| Modern UI           | CustomTkinter with rounded widgets and clean layout        |
-| Platforms           | Windows (.exe), macOS (.dmg), or run from source           |
-
-All processing is done locally; no account or API key is required.
-
----
+- **Parallel downloads** sets a shared limit of 1–16 active files. The default is 8. Try 12 or 16 if the combined rate is still below your connection speed. Reduce the value if requests fail or throughput falls. A single video uses one file slot.
+- Channel and playlist transfers start as soon as entries arrive. The count grows while the app reads more pages. Repeated YouTube video IDs are skipped within a batch. Batch filenames include the media ID to keep identically titled videos separate.
+- **Original audio** saves an available audio-only stream without converting it. Other formats include MP3, AAC, FLAC, WAV and OGG. **Video** supports MP4 up to 4K or the best available quality.
+- **Settings** contains subtitles, SponsorBlock, cookies, optional Telegram uploads and the yt-dlp updater. The moon or sun button switches between light and dark mode.
 
 ## Run from source (developers)
 
 ### Requirements
 
-- **Python 3.8+**
-- Nothing else -- FFmpeg is included via the `imageio-ffmpeg` package (downloaded automatically on first run).
+- **Python 3.11+**
+- FFmpeg is included via `imageio-ffmpeg`.
+- For full YouTube support, put [Deno or Node.js 22+](https://github.com/yt-dlp/yt-dlp/wiki/EJS) on PATH. The app enables both runtimes and installs the matching JavaScript solver via `yt-dlp[default]`.
 
 ### Setup and run
 

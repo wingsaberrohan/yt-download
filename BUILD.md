@@ -33,7 +33,7 @@ On Mac, the build produces **YT-Downloader.app**, which users install by draggin
 
 ## Windows: .exe folder vs installer
 
-By default, PyInstaller produces a **folder** (`dist/YT-Downloader/`) with `YT-Downloader.exe` inside. You can zip and share it (portable — no install). To get a **proper installer** that installs like other Windows apps (Program Files, Start Menu, Add/Remove Programs), use Inno Setup.
+PyInstaller produces a portable folder containing `YT-Downloader.exe` and its dependencies. Use Inno Setup to build a per-user installer with Start Menu shortcuts and an uninstaller.
 
 ### Step 1: Build the app with PyInstaller
 
@@ -62,15 +62,15 @@ You get: `dist\YT-Downloader\` (folder with YT-Downloader.exe and dependencies).
    ```
 
 3. **Output**
-   - Installer is created at: `dist\YouTube-Downloader-Setup-3.0.exe` (or the version in the .iss file).
+   - Installer is created at: `dist\YouTube-Downloader-Setup-3.3.exe` (or the version in the .iss file).
 
 **What the installer does**
-- Installs the app to `C:\Program Files\YouTube Downloader\` (or user choice)
+- Installs under the current user's Programs folder without requiring administrator rights
 - Adds **Start Menu** shortcut (YouTube Downloader)
 - Optional **Desktop** shortcut (checkbox during install)
-- Adds an entry in **Settings → Apps** (Add/Remove Programs) so users can uninstall cleanly
+- Adds an entry in **Settings → Apps** and preserves downloaded media and history during uninstall
 
-**Install for yourself:** Run `YouTube-Downloader-Setup-3.0.exe` and follow the wizard. The app will appear in the Start Menu like any other installed program.
+**Install for yourself:** Run `YouTube-Downloader-Setup-3.3.exe` and follow the wizard. The app will appear in the Start Menu like any other installed program.
 
 ---
 
@@ -79,6 +79,6 @@ You get: `dist\YT-Downloader\` (folder with YT-Downloader.exe and dependencies).
 | Platform | Build output           | Installable form                          |
 |----------|------------------------|-------------------------------------------|
 | **macOS**  | `YT-Downloader.app`    | Drag to Applications (or use .dmg)       |
-| **Windows** | `YT-Downloader\` folder | Run **YouTube-Downloader-Setup-3.0.exe** to install like a normal app |
+| **Windows** | `YT-Downloader\` folder | Run **YouTube-Downloader-Setup-3.3.exe** to install like a normal app |
 
 The GitHub Actions workflow (on tag push) currently produces the **zip** (Windows) and **.dmg** (Mac). To publish the **Windows installer** from CI, you would add an Inno Setup step (e.g. install Inno Setup and run `iscc`); the script in `installer/YouTube-Downloader.iss` is ready for that if you want to add it later.

@@ -5,12 +5,15 @@ and cancellation.
 """
 import os
 import threading
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import time
+from io import StringIO
+from pathlib import Path
+from urllib.parse import urlsplit
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from queue import Queue, Empty
+from queue import Queue
 from typing import List, Optional
 
-import yt_dlp
 
 MP4_QUALITIES = [
     ("Best available", "bestvideo+bestaudio/best"),
@@ -28,6 +31,7 @@ AUDIO_FORMATS = [
     ("FLAC (lossless)", "flac", "0"),
     ("WAV (lossless)", "wav", "0"),
     ("OGG - 256 kbps", "vorbis", "256"),
+    ("Original audio", "original", ""),
 ]
 
 FORMAT_AUDIO = "audio"
@@ -42,6 +46,7 @@ class TrackInfo:
     index: int = 0
     status: str = "pending"
     error: str = ""
+    needs_resolution: bool = False
 
 
 @dataclass
@@ -49,6 +54,7 @@ class PlaylistResult:
     playlist_title: str = ""
     total: int = 0
     tracks: List[TrackInfo] = field(default_factory=list)
+    scanning: bool = False
 
     @property
     def done_count(self):
@@ -115,16 +121,6 @@ def get_audio_format(audio_format_name: str) -> tuple:
     return AUDIO_FORMATS[0][1], AUDIO_FORMATS[0][2]
 
 
-def _format_speed(speed_bytes: Optional[float]) -> str:
-    if speed_bytes is None or speed_bytes <= 0:
-        return ""
-    if speed_bytes >= 1_048_576:
-        return f"{speed_bytes / 1_048_576:.1f} MB/s"
-    if speed_bytes >= 1024:
-        return f"{speed_bytes / 1024:.0f} KB/s"
-    return f"{speed_bytes:.0f} B/s"
-
-
 def _build_ydl_opts(
     format_type: str,
     quality_name: str,
@@ -136,10 +132,16 @@ def _build_ydl_opts(
     sub_langs: Optional[List[str]] = None,
     remove_sponsors: bool = False,
     cookiefile: Optional[str] = None,
+    workers: int = 1,
+    batch: bool = False,
 ) -> dict:
-    out_tmpl = output_dir.replace("\\", "/").rstrip("/") + "/%(title)s.%(ext)s"
+    # Distinct videos can share a title. Never let parallel jobs share a .part file.
+    name = "%(title)s [%(id)s].%(ext)s" if batch else "%(title)s.%(ext)s"
+    out_tmpl = os.path.join(output_dir.replace("%", "%%"), name)
 
-    if format_type == FORMAT_AUDIO:
+    if format_type == FORMAT_AUDIO and get_audio_format(audio_format_name)[0] == "original":
+        opts = {"format": "bestaudio", "outtmpl": out_tmpl}
+    elif format_type == FORMAT_AUDIO:
         codec, quality = get_audio_format(audio_format_name)
         opts = {
             "format": "bestaudio/best",
@@ -188,14 +190,22 @@ def _build_ydl_opts(
             {"key": "SponsorBlock", "categories": cats, "when": "after_filter"},
             {"key": "ModifyChapters", "remove_sponsor_segments": cats},
         ]
-    if cookiefile and os.path.isfile(cookiefile):
-        opts["cookiefile"] = cookiefile
-
-    # Faster DASH/HLS: parallel fragments + larger HTTP chunks (within yt-dlp)
-    opts["concurrent_fragment_downloads"] = 6
-    opts["http_chunk_size"] = 10 * 1024 * 1024  # 10 MiB
-
+    opts.update(_network_options(cookiefile))
+    opts.update(
+        noplaylist=True, quiet=True, noprogress=True, progress_delta=0.125,
+        buffersize=64 * 1024, http_chunk_size=10 * 1024 * 1024,
+        # Share a budget of 32 native DASH/HLS fragment requests across files.
+        concurrent_fragment_downloads=min(8, 32 // workers),
+    )
     return opts
+
+
+def _network_options(cookiefile):
+    options = {"js_runtimes": {"deno": {}, "node": {}}}
+    if cookiefile:
+        # yt-dlp writes its jar on close. Keep separate in-memory copies per job.
+        options["cookiefile"] = StringIO(Path(cookiefile).read_text(encoding="utf-8-sig"))
+    return options
 
 
 def _merge_opts(base: dict, strategy: dict) -> dict:
@@ -211,108 +221,100 @@ def _merge_opts(base: dict, strategy: dict) -> dict:
     return out
 
 
-def extract_playlist_info(url: str) -> PlaylistResult:
-    """Extract playlist metadata without downloading. Works for single videos too."""
-    result = PlaylistResult()
-    opts = {
-        "extract_flat": True,
-        "quiet": True,
-        "no_warnings": True,
-        "skip_download": True,
-    }
+def _domain(url, *domains):
+    host = (urlsplit(url).hostname or "").rstrip(".")
+    return any(host == domain or host.endswith("." + domain) for domain in domains)
+
+
+def _check_source(url):
+    if _domain(url, "spotify.com", "spotify.link", "spoti.fi"):
+        raise ValueError("Spotify does not offer direct playlist downloads here. Use a YouTube Music link.")
+    if _domain(url, "gaana.com"):
+        raise ValueError("Gaana playlists are unsupported. Use a YouTube Music or JioSaavn link.")
+
+
+def _entries(ydl, info, visited, cancel):
+    """Flatten lazy channel tabs and playlist redirects into individual media links."""
+    if not info or cancel.is_set():
+        return
+    if info.get("entries") is not None:
+        for entry in info["entries"]:
+            if cancel.is_set():
+                return
+            yield from _entries(ydl, entry, visited, cancel)
+        return
+
+    if info.get("ie_key") in ("YoutubeTab", "YoutubePlaylist"):
+        url = info["url"]
+        if url not in visited:
+            visited.add(url)
+            nested = ydl.extract_info(url, download=False, process=False)
+            yield from _entries(ydl, nested, visited, cancel)
+        return
+
+    # For transparent entries (e.g. JioSaavn), keep the shareable song URL in history.
+    link = info.get("webpage_url") or info.get("url")
+    if info.get("ie_key") == "Youtube" and info.get("url"):
+        link = info["url"]
+    if link:
+        yield TrackInfo(link, info.get("title") or link)
+
+
+def _scan_source(url, cookiefile, cancel, emit):
+    """Send entries to the workers while yt-dlp is still paging through the source."""
+    import yt_dlp
+
+    _check_source(url)
+    opts = dict(_network_options(cookiefile), extract_flat="in_playlist",
+                quiet=True, no_warnings=True, skip_download=True)
+    # process=False exposes lazy entry generators instead of materializing every page.
+    # Other extractors may need yt-dlp to resolve redirects before we see a playlist.
+    raw = _domain(url, "youtube.com", "youtu.be", "jiosaavn.com", "saavn.com")
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=False, process=not raw)
+        if not info:
+            return ""
+        for track in _entries(ydl, info, {url}, cancel):
+            emit(track)
+        return info.get("title") or url
+
+
+def extract_playlist_info(url: str, cookiefile=None) -> PlaylistResult:
+    """Collect metadata for callers that need the entire playlist at once."""
+    tracks = []
+
+    def collect(track):
+        track.index = len(tracks) + 1
+        tracks.append(track)
+
+    title = _scan_source(url, cookiefile, threading.Event(), collect)
+    return PlaylistResult(title, len(tracks), tracks)
+
+
+def get_video_preview(url: str, cookiefile=None) -> Optional[dict]:
+    """Limit playlist previews to a single video, even on long playlists."""
+    import yt_dlp
+
+    _check_source(url)
+    opts = dict(_network_options(cookiefile), playlistend=1, quiet=True,
+                no_warnings=True, skip_download=True, socket_timeout=10)
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=False)
-
-    if info is None:
-        return result
-
-    entries = info.get("entries")
-    if entries:
-        result.playlist_title = info.get("title", "Playlist")
-        tracks = list(entries)
-        result.total = len(tracks)
-        for i, entry in enumerate(tracks):
-            if entry is None:
-                continue
-            track_url = entry.get("url") or entry.get("webpage_url") or ""
-            if not track_url and entry.get("id"):
-                track_url = f"https://www.youtube.com/watch?v={entry['id']}"
-            result.tracks.append(TrackInfo(
-                url=track_url,
-                title=entry.get("title", f"Track {i+1}"),
-                index=i + 1,
-            ))
-    else:
-        result.playlist_title = info.get("title", "Single video")
-        result.total = 1
-        video_url = info.get("webpage_url") or info.get("original_url") or url
-        result.tracks.append(TrackInfo(
-            url=video_url,
-            title=info.get("title", "Video"),
-            index=1,
-        ))
-
-    return result
+        while info and info.get("entries") is not None:
+            info = next((item for item in info["entries"] if item), None)
+        if info:
+            return {"title": info.get("title") or url, "thumbnail": info.get("thumbnail")}
+    return None
 
 
-def get_video_preview(url: str) -> Optional[dict]:
-    """
-    Extract title and thumbnail URL for the first/single video (no download).
-    Returns {"title": str, "thumbnail": str} or None on error.
-    """
-    opts = {
-        "extract_flat": False,
-        "quiet": True,
-        "no_warnings": True,
-        "skip_download": True,
-    }
-    try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url, download=False)
-        if not info:
-            return None
-        entries = info.get("entries")
-        if entries:
-            first = None
-            for e in entries:
-                if e is not None:
-                    first = e
-                    break
-            if first is None:
-                return None
-            info = first
-        title = info.get("title") or "Unknown"
-        thumbnail = info.get("thumbnail") or ""
-        return {"title": title, "thumbnail": thumbnail}
-    except Exception:
-        return None
-
-
-DEFAULT_WORKERS = 3
-MAX_WORKERS = 8
+DEFAULT_WORKERS = 8
+MAX_WORKERS = 16
 FFMPEG_CHECK_INTERVAL_SECONDS = 7 * 24 * 60 * 60
 
 
-def _download_single_track(
-    track: TrackInfo,
-    output_dir: str,
-    format_type: str,
-    quality_name: str,
-    message_queue: Queue,
-    total: int,
-    cancel_event: threading.Event = None,
-    audio_format_name: str = "",
-    write_subs: bool = False,
-    sub_langs: Optional[List[str]] = None,
-    remove_sponsors: bool = False,
-    cookiefile: Optional[str] = None,
-):
-    """Download one track. Called from the thread pool."""
-    if cancel_event and cancel_event.is_set():
-        track.status = "failed"
-        track.error = "Cancelled"
-        message_queue.put((MSG_TRACK_FAILED, track))
-        return
+def _download_single_track(track, output_dir, format_type, quality_name, message_queue,
+                           cancel_event, workers, batch, **options):
+    import yt_dlp
 
     class QuietLogger:
         def debug(self, msg): pass
@@ -322,159 +324,196 @@ def _download_single_track(
 
     track.status = "downloading"
     message_queue.put((MSG_TRACK_START, track))
+    next_update = 0.0
 
-    def progress_hook(d):
-        if cancel_event and cancel_event.is_set():
-            raise _DownloadCancelled("Download cancelled by user")
+    def check_cancel():
+        if cancel_event.is_set():
+            raise _DownloadCancelled("Cancelled")
 
-        st = d.get("status")
-        if st == "downloading":
-            downloaded = d.get("downloaded_bytes", 0) or 0
-            total_bytes = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
-            speed = d.get("speed")
-            speed_str = _format_speed(speed)
+    def progress_hook(data):
+        nonlocal next_update
+        check_cancel()
+        status = data.get("status")
+        if status == "downloading":
+            now = time.monotonic()
+            if now < next_update:
+                return
+            next_update = now + 0.125
+            track.title = data.get("info_dict", {}).get("title") or track.title
+            downloaded = data.get("downloaded_bytes") or 0
+            total = data.get("total_bytes") or data.get("total_bytes_estimate") or 0
+            pct = min(downloaded / total, 1.0) if total else 0
+            message_queue.put((MSG_TRACK_PERCENT, (
+                track.index, pct, data.get("speed") or 0, downloaded, total,
+            )))
+        elif status == "finished":
+            next_update = 0.0
+            message_queue.put((MSG_TRACK_PHASE, (track.index, "Processing")))
 
-            pct_float = 0.0
-            if total_bytes > 0:
-                pct_float = min(downloaded / total_bytes, 1.0)
+    def postprocessor_hook(data):
+        if data.get("status") == "started":
+            check_cancel()
+            action = {"ExtractAudio": "Converting", "Merger": "Merging",
+                      "ModifyChapters": "Editing"}.get(data.get("postprocessor"))
+            if action:
+                message_queue.put((MSG_TRACK_PHASE, (track.index, action)))
 
-            tb = int(total_bytes) if total_bytes else None
-            message_queue.put((
-                MSG_TRACK_PERCENT,
-                (track.index, pct_float, speed_str, int(downloaded), tb),
-            ))
-
-            pct = d.get("_percent_str", "").strip()
-            eta = d.get("_eta_str", "").strip()
-            if pct:
-                msg = f"  [{track.index}/{total}] {pct}"
-                if speed_str:
-                    msg += f" at {speed_str}"
-                if eta:
-                    msg += f" ETA {eta}"
-                message_queue.put((MSG_TRACK_PROGRESS, msg))
-        elif st == "finished" and d.get("postprocessor") is None:
-            # Download bytes complete; FFmpeg/postprocessors may still run
-            message_queue.put((
-                MSG_TRACK_PHASE,
-                (track.index, "Processing…"),
-            ))
-
-    def postprocessor_hook(d):
-        try:
-            if d.get("status") == "started":
-                pp = d.get("postprocessor") or "convert"
-                message_queue.put((
-                    MSG_TRACK_PHASE,
-                    (track.index, f"Converting ({pp})…"),
-                ))
-        except Exception:
-            pass
-
-    base_opts = _build_ydl_opts(
-        format_type, quality_name, output_dir,
-        audio_format_name=audio_format_name,
-        logger=QuietLogger(),
-        progress_hooks=[progress_hook],
-        write_subs=write_subs,
-        sub_langs=sub_langs,
-        remove_sponsors=remove_sponsors,
-        cookiefile=cookiefile,
-    )
-    base_opts["noplaylist"] = True
-    pph = list(base_opts.get("postprocessor_hooks") or [])
-    pph.append(postprocessor_hook)
-    base_opts["postprocessor_hooks"] = pph
-
-    last_error = None
     for strategy in FALLBACK_STRATEGIES:
-        if cancel_event and cancel_event.is_set():
-            track.status = "failed"
-            track.error = "Cancelled"
-            message_queue.put((MSG_TRACK_FAILED, track))
-            return
-        opts = _merge_opts(base_opts, strategy)
         try:
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                ydl.download([track.url])
+            check_cancel()
+            if format_type == FORMAT_MP4 and _domain(track.url, "jiosaavn.com", "saavn.com"):
+                raise ValueError("Select Audio for JioSaavn songs.")
+            opts = _build_ydl_opts(
+                format_type, quality_name, output_dir,
+                logger=QuietLogger(), progress_hooks=[progress_hook],
+                workers=workers, batch=batch, **options,
+            )
+            opts["postprocessor_hooks"] = [postprocessor_hook]
+            with yt_dlp.YoutubeDL(_merge_opts(opts, strategy)) as ydl:
+                info = ydl.extract_info(track.url, download=True)
+                if not info:
+                    raise RuntimeError("No media found")
+                track.title = info.get("title") or track.title
             track.status = "done"
             message_queue.put((MSG_TRACK_DONE, track))
             return
-        except _DownloadCancelled:
+        except Exception as exc:
+            if not cancel_event.is_set() and _is_403_or_forbidden(exc) and strategy != FALLBACK_STRATEGIES[-1]:
+                continue
             track.status = "failed"
-            track.error = "Cancelled"
+            track.error = "Cancelled" if cancel_event.is_set() else str(exc)
             message_queue.put((MSG_TRACK_FAILED, track))
             return
-        except Exception as e:
-            last_error = e
-            if _is_403_or_forbidden(e) and strategy != FALLBACK_STRATEGIES[-1]:
+
+
+def _schedule(result, inputs, messages, cancel, limit, output_dir, format_type, quality_name, options):
+    from yt_dlp.extractor.youtube import YoutubeIE
+
+    def key(track):
+        if YoutubeIE.suitable(track.url):
+            return YoutubeIE.get_temp_id(track.url) or track.url
+        return track.url
+
+    jobs = Queue()
+    lock = threading.Lock()
+    seen = set()
+    single = len(inputs) == 1 and YoutubeIE.suitable(inputs[0].url)
+    workers = 1 if single else limit
+
+    def enqueue(track, batch):
+        if cancel.is_set() and track.status == "pending":
+            track.status, track.error = "failed", "Cancelled"
+        identity = key(track)
+        with lock:
+            if identity in seen:
+                return
+            seen.add(identity)
+            result.tracks.append(track)
+            result.total += 1
+            track.index = result.total
+            if result.total == 1:
+                messages.put((MSG_PLAYLIST_INFO, result))
+            if track.status == "failed":
+                messages.put((MSG_TRACK_FAILED, track))
+            elif track.status == "pending":
+                jobs.put((track, batch))
+
+    def resolve(source):
+        found = False
+
+        def emit(track):
+            nonlocal found
+            found = True
+            enqueue(track, True)
+
+        try:
+            if cancel.is_set():
+                raise _DownloadCancelled("Cancelled")
+            title = _scan_source(source.url, options["cookiefile"], cancel, emit)
+            if cancel.is_set():
+                raise _DownloadCancelled("Cancelled")
+            if not found:
+                raise ValueError("No downloadable items found")
+            if len(inputs) == 1:
+                result.playlist_title = title
+            messages.put((MSG_LOG, f"Read {title}"))
+        except Exception as exc:
+            # Retain a failed source for retry, including a partially scanned channel.
+            source.status = "failed"
+            source.error = "Cancelled" if cancel.is_set() else str(exc)
+            enqueue(source, True)
+
+    def worker():
+        while True:
+            job = jobs.get()
+            if job is None:
+                return
+            track, batch = job
+            if cancel.is_set():
+                track.status, track.error = "failed", "Cancelled"
                 continue
-            break
-    track.status = "failed"
-    track.error = str(last_error) if last_error else "Unknown error"
-    message_queue.put((MSG_TRACK_FAILED, track))
+            _download_single_track(track, output_dir, format_type, quality_name,
+                                   messages, cancel, workers, batch, **options)
 
+    sources = []
+    for track in inputs:
+        if track.needs_resolution and not YoutubeIE.suitable(track.url):
+            sources.append(track)
+        else:
+            track.needs_resolution = False
+            enqueue(track, len(inputs) > 1)
 
-def download_tracks(
-    tracks: List[TrackInfo],
-    output_dir: str,
-    format_type: str,
-    quality_name: str,
-    message_queue: Queue,
-    playlist_result: PlaylistResult,
-    max_workers: int = DEFAULT_WORKERS,
-    cancel_event: threading.Event = None,
-    audio_format_name: str = "",
-    write_subs: bool = False,
-    sub_langs: Optional[List[str]] = None,
-    remove_sponsors: bool = False,
-    cookiefile: Optional[str] = None,
-):
-    """Download tracks in parallel using a thread pool."""
-    workers = max(1, min(max_workers, MAX_WORKERS))
-
-    if workers == 1 or len(tracks) == 1:
-        for track in tracks:
-            if cancel_event and cancel_event.is_set():
-                track.status = "failed"
-                track.error = "Cancelled"
-                message_queue.put((MSG_TRACK_FAILED, track))
-                continue
-            _download_single_track(
-                track, output_dir, format_type, quality_name,
-                message_queue, playlist_result.total,
-                cancel_event=cancel_event,
-                audio_format_name=audio_format_name,
-                write_subs=write_subs,
-                sub_langs=sub_langs,
-                remove_sponsors=remove_sponsors,
-                cookiefile=cookiefile,
-            )
-        return
-
-    message_queue.put((MSG_LOG, f"Downloading with {workers} parallel workers..."))
-
+    # Scans never take download slots. Queued jobs are lightweight references, not
+    # futures, and we never create a pool per channel, playlist or queued link.
+    messages.put((MSG_LOG, f"Downloading up to {workers} files at once"))
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = {
-            pool.submit(
-                _download_single_track,
-                track, output_dir, format_type, quality_name,
-                message_queue, playlist_result.total,
-                cancel_event=cancel_event,
-                audio_format_name=audio_format_name,
-                write_subs=write_subs,
-                sub_langs=sub_langs,
-                remove_sponsors=remove_sponsors,
-                cookiefile=cookiefile,
-            ): track
-            for track in tracks
-        }
-        for future in as_completed(futures):
+        futures = [pool.submit(worker) for _ in range(workers)]
+        try:
+            if sources:
+                with ThreadPoolExecutor(max_workers=min(3, limit, len(sources))) as scans:
+                    for _ in scans.map(resolve, sources):
+                        pass
+        finally:
+            result.scanning = False
+            for _ in range(workers):
+                jobs.put(None)
+        for future in futures:
             future.result()
 
 
+def _run_batch(result, output_dir, format_type, quality_name, max_workers,
+               cancel_event, **options):
+    messages = Queue()
+    cancel = cancel_event or threading.Event()
+    limit = max(1, min(max_workers, MAX_WORKERS))
+    inputs = result.tracks
+    result.tracks = []
+    result.total = 0
+    result.scanning = True
+
+    def run():
+        try:
+            os.makedirs(output_dir, exist_ok=True)
+            _schedule(result, inputs, messages, cancel, limit, output_dir,
+                      format_type, quality_name, options)
+        except Exception as exc:
+            messages.put((MSG_LOG, f"Download failed: {exc}"))
+            if not result.tracks:
+                result.tracks = inputs
+                result.total = len(inputs)
+            for track in result.tracks:
+                if track.status in ("pending", "downloading"):
+                    track.status, track.error = "failed", str(exc)
+        finally:
+            result.scanning = False
+            messages.put((MSG_FINISHED, result))
+
+    threading.Thread(target=run, daemon=True).start()
+    return messages, cancel
+
+
 def start_download(
-    url: str,
+    url: str | List[str],
     output_dir: str,
     format_type: str,
     quality_name: str,
@@ -486,54 +525,14 @@ def start_download(
     remove_sponsors: bool = False,
     cookiefile: Optional[str] = None,
 ) -> tuple:
-    """
-    High-level download entry point. Returns (message_queue, cancel_event).
-    Caller should poll message_queue for updates.
-    """
-    message_queue = Queue()
-    if cancel_event is None:
-        cancel_event = threading.Event()
-
-    def run():
-        message_queue.put((MSG_LOG, "Fetching playlist/video info..."))
-        try:
-            result = extract_playlist_info(url)
-        except Exception as e:
-            result = PlaylistResult()
-            result.playlist_title = "Error"
-            message_queue.put((MSG_LOG, f"Failed to fetch info: {e}"))
-            message_queue.put((MSG_FINISHED, result))
-            return
-
-        if cancel_event.is_set():
-            message_queue.put((MSG_LOG, "Cancelled."))
-            message_queue.put((MSG_FINISHED, result))
-            return
-
-        if not result.tracks:
-            message_queue.put((MSG_LOG, "No tracks found."))
-            message_queue.put((MSG_FINISHED, result))
-            return
-
-        message_queue.put((MSG_PLAYLIST_INFO, result))
-        message_queue.put((MSG_LOG,
-            f"Found {result.total} track(s) in \"{result.playlist_title}\""))
-
-        os.makedirs(output_dir, exist_ok=True)
-        download_tracks(
-            result.tracks, output_dir, format_type, quality_name,
-            message_queue, result, max_workers=max_workers,
-            cancel_event=cancel_event, audio_format_name=audio_format_name,
-            write_subs=write_subs, sub_langs=sub_langs,
-            remove_sponsors=remove_sponsors,
-            cookiefile=cookiefile,
-        )
-        message_queue.put((MSG_FINISHED, result))
-
-    thread = threading.Thread(target=run, daemon=True)
-    thread.start()
-    return message_queue, cancel_event
-
+    """Run one URL or a mixed queue of links and playlists under a single limit."""
+    urls = [url] if isinstance(url, str) else url
+    tracks = [TrackInfo(link, link, i, needs_resolution=True)
+              for i, link in enumerate(dict.fromkeys(urls), 1)]
+    result = PlaylistResult("Queue", len(tracks), tracks)
+    return _run_batch(result, output_dir, format_type, quality_name, max_workers, cancel_event,
+                      audio_format_name=audio_format_name, write_subs=write_subs, sub_langs=sub_langs,
+                      remove_sponsors=remove_sponsors, cookiefile=cookiefile)
 
 def retry_failed(
     playlist_result: PlaylistResult,
@@ -548,37 +547,12 @@ def retry_failed(
     remove_sponsors: bool = False,
     cookiefile: Optional[str] = None,
 ) -> tuple:
-    """Retry only the failed tracks. Returns (message_queue, cancel_event)."""
-    message_queue = Queue()
-    if cancel_event is None:
-        cancel_event = threading.Event()
-
-    failed = playlist_result.failed_tracks
-    if not failed:
-        message_queue.put((MSG_LOG, "No failed tracks to retry."))
-        message_queue.put((MSG_FINISHED, playlist_result))
-        return message_queue, cancel_event
-
-    for t in failed:
-        t.status = "pending"
-        t.error = ""
-
-    message_queue.put((MSG_LOG, f"Retrying {len(failed)} failed track(s)..."))
-
-    def run():
-        download_tracks(
-            failed, output_dir, format_type, quality_name,
-            message_queue, playlist_result, max_workers=max_workers,
-            cancel_event=cancel_event, audio_format_name=audio_format_name,
-            write_subs=write_subs, sub_langs=sub_langs,
-            remove_sponsors=remove_sponsors,
-            cookiefile=cookiefile,
-        )
-        message_queue.put((MSG_FINISHED, playlist_result))
-
-    thread = threading.Thread(target=run, daemon=True)
-    thread.start()
-    return message_queue, cancel_event
+    """Retry failed files, including links whose playlist lookup failed."""
+    for track in playlist_result.failed_tracks:
+        track.status, track.error = "pending", ""
+    return _run_batch(playlist_result, output_dir, format_type, quality_name, max_workers,
+                      cancel_event, audio_format_name=audio_format_name, write_subs=write_subs,
+                      sub_langs=sub_langs, remove_sponsors=remove_sponsors, cookiefile=cookiefile)
 
 
 def check_ffmpeg() -> bool:
